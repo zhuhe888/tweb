@@ -20,3 +20,4 @@ import './memberTags';
 import './wallet';
 import './walletTonConnect';
 import './wallpapers';
+import './localAssistant';

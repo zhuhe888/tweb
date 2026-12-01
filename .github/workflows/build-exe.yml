@@ -1,0 +1,57 @@
+name: build-exe
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.16.0
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install web dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build web dist (vite only, skip tests/typecheck)
+        run: pnpm exec vite build
+
+      - name: Add public assets (vite copyPublicDir is false upstream)
+        shell: pwsh
+        run: Copy-Item -Recurse public/assets dist/assets
+
+      - name: Assemble electron app
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path electron-app | Out-Null
+          Copy-Item electron/main.js electron-app/
+          Copy-Item electron/package.json electron-app/
+          Copy-Item electron/icon.png electron-app/
+          Copy-Item -Recurse dist electron-app/dist
+
+      - name: Install electron dependencies
+        working-directory: electron-app
+        run: npm install --no-audit --no-fund
+
+      - name: Package Windows portable exe
+        working-directory: electron-app
+        run: npx electron-builder --win portable
+
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: tg-local-demo-exe
+          path: electron-app/out/*.exe
+          retention-days: 14

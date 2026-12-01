@@ -223,21 +223,41 @@ namespace I18n {
       // * entry win, and a key the platform pack does not translate keeps
       // * its English text instead of surfacing as a raw key.
       if(isLocalMode()) {
-        const strings: LangPackString[] = [];
-        formatLocalStrings(lang.default, strings);
-        formatLocalStrings(langSign.default, strings);
-        strings.push(...zhHansLangPackStrings);
+        // * This branch sits on the boot path (getCacheLangPackAndApply
+        // * awaits loadLocalLangPack when no pack is cached), so it must
+        // * never throw or stall the first paint (phase-2B fix): any
+        // * problem with the bundled pack — a malformed entry, a broken
+        // * import — degrades to the upstream English local pack below
+        // * instead of taking the whole boot down with it. Entries are
+        // * also shape-checked one by one: a single bad string must not
+        // * poison the merged pack that applyLangPack stores.
+        try {
+          const strings: LangPackString[] = [];
+          formatLocalStrings(lang.default, strings);
+          formatLocalStrings(langSign.default, strings);
+          for(const string of zhHansLangPackStrings) {
+            if(
+              string &&
+              typeof(string.key) === 'string' &&
+              (string._ === 'langPackString' || string._ === 'langPackStringPluralized')
+            ) {
+              strings.push(string);
+            }
+          }
 
-        const langPack: LangPackDifference = {
-          _: 'langPackDifference',
-          from_version: 0,
-          lang_code: ZH_HANS_LANG_CODE,
-          strings,
-          version: App.langPackVersion,
-          countries: countries.default,
-          localVersion
-        };
-        return langPack;
+          const langPack: LangPackDifference = {
+            _: 'langPackDifference',
+            from_version: 0,
+            lang_code: ZH_HANS_LANG_CODE,
+            strings,
+            version: App.langPackVersion,
+            countries: countries.default,
+            localVersion
+          };
+          return langPack;
+        } catch(err) {
+          console.error('local lang pack failed to build, falling back to English', err);
+        }
       }
 
       const strings: LangPackString[] = [];

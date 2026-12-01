@@ -563,6 +563,18 @@ const lang = {
   'LiteMode.Key.effects_reactions.Title': 'Reaction effect',
   'LiteMode.Key.effects_premiumstickers.Title': 'Premium stickers effect',
   'LiteMode.Key.effects_emoji.Title': 'Emoji effect',
+  // * Local mode (PC offline build): the local assistant panel's own
+  // * strings — every other label in it reuses an existing key.
+  'LocalMode.Assistant': 'Local Assistant',
+  'LocalMode.ReplyAsPeer': 'Reply as the Other Side',
+  'LocalMode.Premium': 'Premium',
+  'LocalMode.ReplySend': 'Send as the Other Side',
+  'LocalMode.NoChatOpen': 'Open a private chat first — this section speaks as the other side in that chat.',
+  'LocalMode.GroupReplyUnsupported': 'Replying as a member is not supported in group chats yet.',
+  'LocalMode.SavedToast': 'Saved',
+  'LocalMode.ContactCreated': 'Contact created',
+  'LocalMode.Phone': 'Phone (optional)',
+  'LocalMode.ReplyMessage': 'Message as the other side',
   'StickersTab.SearchPlaceholder': 'Search Stickers',
   'ForwardedFrom': 'Forwarded from %s',
   'ForwardedStoryFrom1': 'Story From %s',

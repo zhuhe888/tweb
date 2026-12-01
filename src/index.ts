@@ -52,6 +52,7 @@ import {changeAccount} from '@lib/accounts/changeAccount';
 import {getValidatedAccount} from '@lib/accounts/getValidatedAccount';
 import {MAX_ACCOUNTS_FREE, MAX_ACCOUNTS_PREMIUM} from '@lib/accounts/constants';
 import sessionStorage from '@lib/sessionStorage';
+import {seedLocalMode} from '@lib/localMode/seed';
 import replaceChildrenPolyfill from '@helpers/dom/replaceChildrenPolyfill';
 import listenForWindowPrint from '@helpers/dom/windowPrint';
 import cancelImageEvents from '@helpers/dom/cancelImageEvents';
@@ -435,6 +436,11 @@ if(import.meta.env.DEV || import.meta.env.VITE_PREVIEW) {
 
 /* false &&  */document.addEventListener('DOMContentLoaded', async() => {
   const perf = performance.now();
+  // * Local mode (PC offline build): seed the fake signed-in slot before
+  // * anything reads the accounts — loadAllStates() further below must
+  // * already see it. No-op when a real account occupies slot 1
+  // * (see lib/localMode/seed.ts).
+  seedLocalMode();
   randomlyChooseVersionFromSearch();
   setSidebarLeftWidth();
   toggleAttributePolyfill();

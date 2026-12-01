@@ -34,6 +34,7 @@ import {createSignal, onCleanup, onMount, Show, untrack, useContext} from 'solid
 import InputField from '@components/inputField';
 import {avatarNew} from '@components/avatarNew';
 import CheckboxFieldTsx from '@components/checkboxFieldTsx';
+import RowTsx from '@components/rowTsx';
 import {attachClickEvent} from '@helpers/dom/clickEvent';
 import {toastNew} from '@components/toast';
 import {i18n} from '@lib/langPack';
@@ -234,7 +235,8 @@ export default function showLocalAssistantPopup(): void {
         const lastName = myLastName.value.trim();
         const premium = myPremium();
 
-        if(firstName !== myOriginal.firstName || lastName !== myOriginal.lastName) {
+        const nameChanged = firstName !== myOriginal.firstName || lastName !== myOriginal.lastName;
+        if(nameChanged) {
           await managers.appProfileManager.updateProfile(firstName, lastName, undefined);
         }
 
@@ -242,10 +244,27 @@ export default function showLocalAssistantPopup(): void {
           await managers.appUsersManager.localModeSetUserPremium(LOCAL_SELF_USER_ID as UserId, premium);
         }
 
+        let photoChanged = false;
         if(myPhoto) {
           await managers.appUsersManager.localModeSetPeerPhoto(rootScope.myId, myPhoto);
-          await managers.appAvatarsManager.removeFromAvatarsCache(rootScope.myId);
           myPhoto = undefined;
+          photoChanged = true;
+        }
+
+        if(nameChanged || photoChanged) {
+          // * Self's avatars must be re-driven after a rename, not only
+          // * after a photo change (phase-2B fix). The initials avatars
+          // * (account menu, profile) do not read the avatar blob cache
+          // * at all — avatarNew draws them from the live peer object —
+          // * so dropping the cache alone cannot refresh them; their
+          // * re-render trigger is the 'avatar_update' broadcast, the
+          // * same event the manager layer itself dispatches on a photo
+          // * change (appUsersManager / appChatsManager). Drop the blob
+          // * cache too (a cached photo must not outlive a rename
+          // * either) and fire the event so every registered avatar for
+          // * self re-renders from the already-updated peer data.
+          await managers.appAvatarsManager.removeFromAvatarsCache(rootScope.myId);
+          rootScope.dispatchEvent('avatar_update', {peerId: rootScope.myId});
         }
 
         updateLocalSeedSlot({firstName, lastName, isPremium: premium});
@@ -322,10 +341,19 @@ export default function showLocalAssistantPopup(): void {
           {contactLastName.container}
         </div>
         {contactPhone.container}
-        <div class="local-mode-toggle-row">
-          <CheckboxFieldTsx toggle signal={[contactPremium, setContactPremium]} />
-          <span>{i18n('LocalMode.Premium')}</span>
-        </div>
+        {/* the toggle control itself is pointer-events: none by design
+            (.checkbox-field-toggle in _checkbox.scss) — it only ever
+            receives clicks through a native Row, which renders as a
+            <label> for checkbox rows and lets the whole row toggle the
+            input (rowTsx.tsx). A bare div + span, as this was at first,
+            leaves the switch mouse-dead. Same composition as the
+            language tab / story settings. */}
+        <RowTsx class="local-mode-toggle-row">
+          <RowTsx.CheckboxFieldToggle>
+            <CheckboxFieldTsx toggle signal={[contactPremium, setContactPremium]} />
+          </RowTsx.CheckboxFieldToggle>
+          <RowTsx.Title>{i18n('LocalMode.Premium')}</RowTsx.Title>
+        </RowTsx>
         <button ref={createBtn} class="btn-primary btn-color-primary local-mode-action">{i18n('Add')}</button>
 
         <div class="local-mode-section-title">{i18n('LocalMode.ReplyAsPeer')}</div>
@@ -364,10 +392,12 @@ export default function showLocalAssistantPopup(): void {
           {myFirstName.container}
           {myLastName.container}
         </div>
-        <div class="local-mode-toggle-row">
-          <CheckboxFieldTsx toggle signal={[myPremium, setMyPremium]} />
-          <span>{i18n('LocalMode.Premium')}</span>
-        </div>
+        <RowTsx class="local-mode-toggle-row">
+          <RowTsx.CheckboxFieldToggle>
+            <CheckboxFieldTsx toggle signal={[myPremium, setMyPremium]} />
+          </RowTsx.CheckboxFieldToggle>
+          <RowTsx.Title>{i18n('LocalMode.Premium')}</RowTsx.Title>
+        </RowTsx>
         <button ref={saveBtn} class="btn-primary btn-color-primary local-mode-action">{i18n('Save')}</button>
       </>
     );

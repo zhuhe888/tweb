@@ -41,11 +41,15 @@
     pointer-events: none;
   }
 
+  // * the Premium switch is a native Row (rowTsx) so the whole row is
+  // * the <label> that toggles it — see localAssistant.tsx. The row
+  // * brings its own inline padding for sidebar sections; the popup
+  // * container already insets the content by 1rem, so zero it here to
+  // * keep the switch aligned with the input fields, and keep only the
+  // * vertical rhythm this partial owns.
   .local-mode-toggle-row {
-    display: flex;
-    align-items: center;
-    gap: .75rem;
     margin-top: 1rem;
+    padding-inline: 0;
   }
 
   .local-mode-action {

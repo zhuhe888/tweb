@@ -19,6 +19,8 @@ import {createSignal} from 'solid-js';
 import commonStateStorage from '@lib/commonStateStorage';
 import Icon from '@components/icon';
 import currencyStarIcon from '@components/currencyStarIcon';
+import {isLocalMode} from '@lib/localMode/seed';
+import {ZH_HANS_LANG_CODE, zhHansLangPackStrings} from '@lib/localMode/zhHansLangPack';
 
 export const langPack: {[actionType: string]: LangPackKey} = {
   'messageActionChatCreate': 'ActionCreateGroup',
@@ -211,6 +213,33 @@ namespace I18n {
       importLocalStrings(),
       import('../countries')
     ]).then(([[lang, langSign], countries]) => {
+      // * Local mode (PC offline build): the first-run default language is
+      // * the bundled Simplified Chinese pack (design doc §6.2). Only the
+      // * no-cache fallback lands here — once any pack is cached in the
+      // * common storage (this one included, or a language the user picked
+      // * in Settings) the cached one wins and this is never consulted.
+      // * The English source strings go UNDER the Chinese ones, the same
+      // * merge getLangPackAndApply makes: applyLangPack lets the later
+      // * entry win, and a key the platform pack does not translate keeps
+      // * its English text instead of surfacing as a raw key.
+      if(isLocalMode()) {
+        const strings: LangPackString[] = [];
+        formatLocalStrings(lang.default, strings);
+        formatLocalStrings(langSign.default, strings);
+        strings.push(...zhHansLangPackStrings);
+
+        const langPack: LangPackDifference = {
+          _: 'langPackDifference',
+          from_version: 0,
+          lang_code: ZH_HANS_LANG_CODE,
+          strings,
+          version: App.langPackVersion,
+          countries: countries.default,
+          localVersion
+        };
+        return langPack;
+      }
+
       const strings: LangPackString[] = [];
       formatLocalStrings(lang.default, strings);
       formatLocalStrings(langSign.default, strings);

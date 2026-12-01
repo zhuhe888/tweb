@@ -55,13 +55,31 @@
  *   a cast, the same invokeApi funnel and local branch serve them:
  *   localMode.createContact, localMode.setUserPremium,
  *   localMode.injectPeerMessage. See the phase-2 report.
+ *
+ * Phase 2B additions:
+ * - The bundled Simplified Chinese pack is served locally (langpack.
+ *   getLangPack / getLanguages / getLanguage / getStrings, plus
+ *   help.getCountriesList which loadLangPack asks for alongside) — design
+ *   doc §6; the first-run default language is set main-thread side in
+ *   I18n.loadLocalLangPack.
+ * - The native Settings -> Edit Profile save path works: account.
+ *   updateProfile / updateUsername / checkUsername update the stored
+ *   self object (the bio is kept in the meta store, see getFullUser).
  */
 
-import type {Chat, Config, Update, User} from '@layer';
+import type {Chat, Config, LangPackLanguage, Update, User} from '@layer';
 import deferredPromise, {CancellablePromise} from '@helpers/cancellablePromise';
 import makeError from '@helpers/makeError';
 import tsNow from '@helpers/tsNow';
+import App from '@config/app';
+import Countries from '../../countries';
 import {logger} from '@lib/logger';
+import {
+  ZH_HANS_LANG_CODE,
+  buildZhHansLangPackDifference,
+  getZhHansString,
+  zhHansLangPackStrings
+} from '@lib/localMode/zhHansLangPack';
 import {
   LOCAL_CHAT_ID_BASE,
   LOCAL_FILE_ID_BASE,
@@ -715,6 +733,40 @@ function storageFileType(mime: string): any {
   }
 }
 
+// * --- bundled languages (design doc §6) ---
+// * The client ships exactly two languages offline: English (the source
+// * pack in src/lang.ts, applied locally) and Simplified Chinese (the
+// * bundled platform export in zhHansLangPack.ts). strings_count is the
+// * client's key count when the pack was built (lang.ts + langSign.ts);
+// * the Settings language list only displays name / native_name, the
+// * counts are informational.
+const LOCAL_LANG_PACK_STRINGS_COUNT = 5972;
+
+function buildLangPackLanguages(): LangPackLanguage[] {
+  return [{
+    _: 'langPackLanguage',
+    pFlags: {official: true},
+    name: 'English',
+    native_name: 'English',
+    lang_code: 'en',
+    plural_code: 'en',
+    strings_count: LOCAL_LANG_PACK_STRINGS_COUNT,
+    translated_count: LOCAL_LANG_PACK_STRINGS_COUNT,
+    translations_url: 'https://translations.telegram.org/en/webk/'
+  }, {
+    _: 'langPackLanguage',
+    pFlags: {official: true},
+    name: 'Chinese (Simplified)',
+    native_name: '简体中文',
+    lang_code: ZH_HANS_LANG_CODE,
+    base_lang_code: 'zh',
+    plural_code: 'zh',
+    strings_count: LOCAL_LANG_PACK_STRINGS_COUNT,
+    translated_count: zhHansLangPackStrings.length,
+    translations_url: 'https://translations.telegram.org/zh-hans/webk/'
+  }];
+}
+
 // * --- handler table ---
 
 type LocalHandler = (params: any) => Promise<any> | any;
@@ -1045,9 +1097,18 @@ const handlers: {[method: string]: LocalHandler} = {
       throw badRequestError('USER_ID_INVALID', 'Local mode: unknown user');
     }
 
+    const fullUser = buildUserFull(user);
+    if(user.id === LOCAL_SELF_USER_ID) {
+      // * the bio set through account.updateProfile lives in the meta store
+      const aboutRecord = await LocalDb.get<{about?: string}>('meta', 'selfAbout');
+      if(aboutRecord?.about) {
+        fullUser.about = aboutRecord.about;
+      }
+    }
+
     return {
       _: 'users.userFull',
-      full_user: buildUserFull(user),
+      full_user: fullUser,
       users: [user],
       chats: []
     };
@@ -1299,6 +1360,63 @@ const handlers: {[method: string]: LocalHandler} = {
 
   'account.updateStatus': () => true,
 
+  // * --- own profile (the native Settings -> Edit Profile save path) ---
+  // * appProfileManager.updateProfile saves the returned user itself, so
+  // * updating the stored self object and handing it back is the whole
+  // * contract. The bio is not part of the TL user object: it is kept in
+  // * the meta store and surfaced by users.getFullUser below.
+  'account.updateProfile': async(params) => {
+    await ensureSelfInDb();
+    const self = await resolveUser(LOCAL_SELF_USER_ID);
+    if(!self) {
+      throw badRequestError('USER_ID_INVALID', 'Local mode: no self user');
+    }
+
+    if(typeof params?.first_name === 'string' && params.first_name) {
+      self.first_name = params.first_name;
+    }
+    if(params?.last_name !== undefined) {
+      self.last_name = params.last_name || undefined;
+    }
+    await LocalDb.put('users', self);
+
+    if(params?.about !== undefined) {
+      await LocalDb.put('meta', {key: 'selfAbout', about: params.about || undefined});
+    }
+
+    return self;
+  },
+
+  'account.updateUsername': async(params) => {
+    await ensureSelfInDb();
+    const self = await resolveUser(LOCAL_SELF_USER_ID);
+    if(!self) {
+      throw badRequestError('USER_ID_INVALID', 'Local mode: no self user');
+    }
+
+    const username = (params?.username || '').replace(/^@/, '');
+    if(username) {
+      self.username = username;
+    } else {
+      delete self.username;
+    }
+    await LocalDb.put('users', self);
+    return self;
+  },
+
+  // * checkUsername answers a plain Bool (available). Locally a name is
+  // * available when it is well-formed and no other dataset user holds it
+  // * (dataset users never carry usernames, so this is the validity check).
+  'account.checkUsername': async(params) => {
+    const username = params?.username || '';
+    if(!/^[a-zA-Z][a-zA-Z0-9_]{4,31}$/.test(username)) {
+      return false;
+    }
+
+    const users = await LocalDb.getAll<User.user>('users');
+    return !users.some((user) => user.id !== LOCAL_SELF_USER_ID && user.username === username);
+  },
+
   // * Web Push registration (pushSingleManager) — locally a no-op success
   'account.registerDevice': () => true,
   'account.unregisterDevice': () => true,
@@ -1306,10 +1424,49 @@ const handlers: {[method: string]: LocalHandler} = {
   // * a stray logOut must not explode; it never gets a 401 from us either
   'auth.logOut': () => true,
 
-  // * --- language pack: stay on the bundled English pack for now ---
-  // * Layer 233 has a single LangPackDifference variant (no Empty /
-  // * NotModified), so an empty difference is expressed with strings: [].
-  // * The bundled zh-hans pack is a later phase (design doc §6).
+  // * --- language packs (design doc §6): two bundled languages, served
+  // * locally. Layer 233 has a single LangPackDifference variant (no
+  // * Empty / NotModified), so an empty difference is strings: [].
+  // * getLangPackAndApply merges the bundled English source strings UNDER
+  // * whatever this returns, so the English answer can be an empty
+  // * difference and the Chinese one the platform export — untranslated
+  // * keys fall back to English natively, like the real client.
+  'langpack.getLangPack': (params) => {
+    if(params?.lang_code === ZH_HANS_LANG_CODE) {
+      return buildZhHansLangPackDifference(App.langPackVersion);
+    }
+
+    if(params?.lang_code === 'en') {
+      return {
+        _: 'langPackDifference',
+        lang_code: 'en',
+        from_version: 0,
+        version: App.langPackVersion,
+        strings: []
+      };
+    }
+
+    throw badRequestError('LANG_CODE_INVALID', `Local mode: no bundled language pack for ${params?.lang_code}`);
+  },
+
+  'langpack.getLanguages': () => buildLangPackLanguages(),
+
+  'langpack.getLanguage': (params) => {
+    const language = buildLangPackLanguages().find((candidate) => candidate.lang_code === params?.lang_code);
+    if(!language) {
+      throw badRequestError('LANG_CODE_INVALID', `Local mode: unknown language ${params?.lang_code}`);
+    }
+    return language;
+  },
+
+  'langpack.getStrings': (params) => {
+    if(params?.lang_code !== ZH_HANS_LANG_CODE) {
+      return [];
+    }
+
+    return (params?.keys || []).map((key: string) => getZhHansString(key)).filter(Boolean);
+  },
+
   'langpack.getDifference': (params) => ({
     _: 'langPackDifference',
     lang_code: params?.lang_code,
@@ -1318,8 +1475,9 @@ const handlers: {[method: string]: LocalHandler} = {
     strings: []
   }),
 
-  'langpack.getLanguages': () => [],
-  'langpack.getStrings': () => [],
+  // * loadLangPack asks for the countries list alongside the pack; the
+  // * bundled object in src/countries.ts IS a help.countriesList.
+  'help.getCountriesList': () => Countries,
 
   // * --- localMode.* pseudo-methods (phase-2B UI surface, see header) ---
   'localMode.createContact': async(params) => {

@@ -109,3 +109,40 @@ export function seedLocalMode() {
     writeRaw(LOCAL_MODE_MARKER_KEY, JSON.stringify({v: 1, seededAt: Date.now()}));
   }
 }
+
+/**
+ * Keep the slot's SessionUserInfo display fields (firstName / lastName /
+ * isPremium) in step after the local assistant renames self or toggles
+ * self premium (phase 2B). The dataset in the worker is the source of
+ * truth for everything rendered inside the IM; the slot fields are what
+ * the account list / account switcher reads, so the two must not drift.
+ * No-op unless slot 1 currently holds the local account.
+ */
+export function updateLocalSeedSlot(fields: {firstName?: string, lastName?: string, isPremium?: boolean}) {
+  if(!isLocalMode()) {
+    return;
+  }
+
+  let slot: any;
+  try {
+    slot = JSON.parse(readRaw('account1') || 'null');
+  } catch(err) {
+    return;
+  }
+
+  if(!slot) {
+    return;
+  }
+
+  if(fields.firstName !== undefined) {
+    slot.firstName = fields.firstName;
+  }
+  if(fields.lastName !== undefined) {
+    slot.lastName = fields.lastName || undefined;
+  }
+  if(fields.isPremium !== undefined) {
+    slot.isPremium = fields.isPremium;
+  }
+
+  writeRaw('account1', JSON.stringify(slot));
+}

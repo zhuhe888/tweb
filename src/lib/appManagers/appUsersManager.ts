@@ -1277,6 +1277,71 @@ export class AppUsersManager extends AppManager {
     });
   }
 
+  // * --- local mode (PC offline build): wrappers for the localMode.*
+  // * pseudo-methods served by the local branch of ApiManager.invokeApi
+  // * (see lib/localMode/localApi.ts). They exist so the assistant UI can
+  // * ask for local-only operations through a manager, never through a
+  // * raw invokeApi from component code; on a real account the local
+  // * branch never runs and these reject like any unhandled method.
+
+  /** Create a contact with name, premium flag and avatar in one go. The
+   * returned user is saved through the usual pipeline, so titles, stars
+   * and avatars render everywhere; the dialog itself is materialized by
+   * the local layer (reloadConversation). */
+  public localModeCreateContact(options: {
+    firstName: string,
+    lastName?: string,
+    phone?: string,
+    premium?: boolean,
+    photo?: {bytes: ArrayBuffer, mime: string}
+  }) {
+    return this.apiManager.invokeApi('localMode.createContact' as any, {
+      first_name: options.firstName,
+      last_name: options.lastName,
+      phone: options.phone,
+      premium: options.premium,
+      photo: options.photo
+    } as any).then((user: MTUser) => {
+      this.saveApiUser(user);
+      this.onContactUpdated(user.id, true);
+      return user;
+    });
+  }
+
+  /** Flip a dataset user's premium flag (self included — "give myself
+   * Premium"). saveApiUser dispatches the usual user_update (and the
+   * premium_toggle_private event for self), so every rendered title
+   * picks the star up or drops it. */
+  public localModeSetUserPremium(userId: UserId, premium: boolean) {
+    return this.apiManager.invokeApi('localMode.setUserPremium' as any, {
+      user_id: userId,
+      premium
+    } as any).then((user: MTUser) => {
+      this.saveApiUser(user);
+      return user;
+    });
+  }
+
+  /** Store an avatar image for a peer (user or chat) in the local file
+   * store and point the peer's photo at it; without `photo` the photo is
+   * cleared. For user peers the stored object is refreshed through
+   * getApiUsers so the render caches see the new photo_id; a chat's new
+   * photo rides the next getDialogs round like any other chat change.
+   * Dropping the tab-side avatar blob cache afterwards is the caller's
+   * job (appAvatarsManager.removeFromAvatarsCache). Returns the local
+   * file id (0 when cleared). */
+  public localModeSetPeerPhoto(peerId: PeerId, photo?: {bytes: ArrayBuffer, mime: string}) {
+    return this.apiManager.invokeApi('localMode.setPeerPhoto' as any, {
+      peer_id: peerId,
+      photo
+    } as any).then(async(fileId: number) => {
+      if(peerId >= 0) {
+        await this.getApiUsers([peerId as UserId]).catch(() => {});
+      }
+      return fileId;
+    });
+  }
+
   /**
    * A list asked for once per day: a menu, a story or a search that wants it does not cost a request.
    * Told to wait, it asks nothing until the wait is over and serves the list it had meanwhile, or none;

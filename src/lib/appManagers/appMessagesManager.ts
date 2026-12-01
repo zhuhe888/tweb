@@ -10189,6 +10189,23 @@ export class AppMessagesManager extends AppManager {
     }
   }
 
+  // * Local mode (PC offline build): inject a message as if the peer sent
+  // * it ("reply as the other side" in the local assistant). Wrapper for
+  // * the localMode.injectPeerMessage pseudo-method served by the local
+  // * branch of ApiManager.invokeApi (see lib/localMode/localApi.ts) —
+  // * the local layer persists the message and feeds it through
+  // * processLocalUpdate(updateNewMessage), so nothing else is needed
+  // * here. On a real account the local branch never runs and this
+  // * rejects like any unhandled method. For a group peer `fromId` must
+  // * name the authoring member.
+  public localModeInjectPeerMessage(options: {peerId: PeerId, text: string, fromId?: UserId}) {
+    return this.apiManager.invokeApi('localMode.injectPeerMessage' as any, {
+      peer_id: options.peerId,
+      message: options.text,
+      from_id: options.fromId
+    } as any);
+  }
+
   public readHistory({peerId, maxId = 0, threadId, monoforumThreadId, force = false}: ReadHistoryArgs) {
     if(DO_NOT_READ_HISTORY) {
       return Promise.resolve();

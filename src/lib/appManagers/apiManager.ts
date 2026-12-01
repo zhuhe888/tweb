@@ -46,7 +46,7 @@ import TempAuthKeys, {StoredTempAuthKey} from '@lib/mtproto/tempAuthKeys';
  */
 import globalRootScope from '@lib/rootScope';
 import RepayRequestHandler from '@appManagers/utils/repayRequestHandler';
-import {invokeLocalApi, isLocalModeId} from '@lib/localMode/localApi';
+import {invokeLocalApi, isLocalModeId, setLocalModeHooks} from '@lib/localMode/localApi';
 
 const PREMIUM_FILE_NETWORKERS_COUNT = 6;
 const REGULAR_FILE_NETWORKERS_COUNT = 3;
@@ -697,6 +697,15 @@ export class ApiManager extends ApiManagerMethods {
     // * (createManagers.ts), and local ids live in a reserved segment, so a
     // * real account can never enter this branch — see lib/localMode/localApi.ts.
     if(isLocalModeId(this.rootScope.myId)) {
+      // * Phase 2: the local layer is a leaf module and cannot reach the
+      // * managers itself; hand it the two pipeline entry points it needs
+      // * (local updates + single-dialog reload) from here, where `this`
+      // * has them. Registration is idempotent and happens before every
+      // * delegated call, so the hooks are always set when a handler runs.
+      setLocalModeHooks({
+        processLocalUpdate: (update) => this.apiUpdatesManager.processLocalUpdate(update),
+        reloadConversation: (peerId) => this.appMessagesManager.reloadConversation(peerId)
+      });
       return invokeLocalApi(method, params, options);
     }
 

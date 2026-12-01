@@ -46,6 +46,7 @@ import TempAuthKeys, {StoredTempAuthKey} from '@lib/mtproto/tempAuthKeys';
  */
 import globalRootScope from '@lib/rootScope';
 import RepayRequestHandler from '@appManagers/utils/repayRequestHandler';
+import {invokeLocalApi, isLocalModeId} from '@lib/localMode/localApi';
 
 const PREMIUM_FILE_NETWORKERS_COUNT = 6;
 const REGULAR_FILE_NETWORKERS_COUNT = 3;
@@ -691,6 +692,14 @@ export class ApiManager extends ApiManagerMethods {
   }
 
   public invokeApi<T extends keyof MethodDeclMap>(method: T, params: MethodDeclMap[T]['req'] = {}, options: InvokeApiOptions = {}): CancellablePromise<MethodDeclMap[T]['res']> {
+    // * Local mode (PC offline build): a local account never touches the
+    // * network. setUserAuth() has set rootScope.myId from the seeded slot
+    // * (createManagers.ts), and local ids live in a reserved segment, so a
+    // * real account can never enter this branch — see lib/localMode/localApi.ts.
+    if(isLocalModeId(this.rootScope.myId)) {
+      return invokeLocalApi(method, params, options);
+    }
+
     // /////this.log('Invoke api', method, params, options);
 
     /* if(!this.lol) {

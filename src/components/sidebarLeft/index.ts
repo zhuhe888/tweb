@@ -1,6 +1,7 @@
 import {createEffect, createRoot, createSignal, createUniqueId, on} from 'solid-js';
 import appImManager from '@lib/appImManager';
 import rootScope from '@lib/rootScope';
+import {isLocalMode} from '@lib/localMode/seed';
 import {createSearchGroup, getSearchTransitionDuration, SearchGroup} from '@components/searchGroup';
 import crossfadeContent, {CROSS_FADE_KEYFRAMES, getAnimatedOptions} from '@helpers/dom/crossfadeContent';
 import DialogsContextMenu from '@components/dialogsContextMenu';
@@ -785,6 +786,17 @@ export class AppSidebarLeft extends SidebarSlider {
       icon: 'user',
       text: 'Contacts',
       onClick: onContactsClick
+    }, {
+      // * Local mode (PC offline build): the local assistant — create
+      // * contacts with avatar/premium, reply as the other side, edit own
+      // * profile. Only exists on a local account (verify), and the popup
+      // * module is imported lazily like the wallet popup below.
+      icon: 'adduser',
+      text: 'LocalMode.Assistant',
+      onClick: () => {
+        import('@components/popups/localAssistant').then(({default: showLocalAssistantPopup}) => showLocalAssistantPopup());
+      },
+      verify: () => isLocalMode()
     }, {
       icon: 'wallet',
       text: 'WalletAttachMoney',

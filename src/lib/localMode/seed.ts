@@ -145,4 +145,32 @@ export function updateLocalSeedSlot(fields: {firstName?: string, lastName?: stri
   }
 
   writeRaw('account1', JSON.stringify(slot));
+
+  // * Verify-and-repair (phase-2B fix): the slot is read on every boot
+  // * before anything renders, so a write that landed torn (quota,
+  // * a racing tab, storage eviction) must not be discovered by the
+  // * next boot's JSON.parse. Re-read what was just written; if it does
+  // * not parse back or no longer carries the local user id, rewrite a
+  // * clean minimal slot from the intended fields. Every step is
+  // * guarded — this runs off the back of a profile save and must never
+  // * throw into it.
+  try {
+    const written = JSON.parse(readRaw('account1') || 'null');
+    if(!written || +written.userId !== LOCAL_SELF_USER_ID) {
+      writeRaw('account1', JSON.stringify({
+        userId: '' + LOCAL_SELF_USER_ID,
+        firstName: slot.firstName,
+        lastName: slot.lastName,
+        isPremium: slot.isPremium
+      }));
+    }
+  } catch(err) {
+    try {
+      writeRaw('account1', JSON.stringify({
+        userId: '' + LOCAL_SELF_USER_ID,
+        firstName: fields.firstName ?? slot.firstName,
+        isPremium: fields.isPremium ?? slot.isPremium
+      }));
+    } catch(e) {}
+  }
 }

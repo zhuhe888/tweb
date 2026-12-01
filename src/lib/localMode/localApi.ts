@@ -19,18 +19,67 @@
  * error — ApiManager's rejectPromise treats 401 SESSION_REVOKED / 406
  * AUTH_KEY_DUPLICATED as a dead session and calls logOut(), which would
  * wipe the seed. Unhandled methods reject with a plain 400 and are logged
- * loudly; the phase-1 workflow is to boot, read those logs, and add
- * handlers (risk R1 in the design doc).
+ * loudly; the workflow is to boot, read those logs, and add handlers
+ * (risk R1 in the design doc).
+ *
+ * Phase 2 additions on top of the phase-1 boot set:
+ * - The dataset becomes writable: contacts (getContacts / importContacts /
+ *   addContact / deleteContacts), dialogs assembled from the dialogs store
+ *   (getDialogs with offset pagination, getPeerDialogs), history
+ *   (getHistory), sending (sendMessage -> updateShortSentMessage),
+ *   readHistory, basic groups (messages.createChat) and avatar downloads
+ *   (upload.getFile for inputPeerPhotoFileLocation).
+ * - Every local write lands in the dataset FIRST and is then pushed through
+ *   the native pipeline (design doc §3.4 — the structural fix for the
+ *   Android build's "created but never shown" bug): sendMessage relies on
+ *   the manager's own updateShortSentMessage handling, peer replies go
+ *   through processLocalUpdate(updateNewMessage), and brand-new dialogs
+ *   are materialized with the same reloadConversation -> getPeerDialogs
+ *   path the real client uses for a message from an unknown dialog.
+ * - Pipeline access: this module is a leaf and cannot import the managers;
+ *   ApiManager hands over the two entry points via setLocalModeHooks()
+ *   from inside the local branch of invokeApi, before delegating the call,
+ *   so the hooks are always set by the time any handler runs.
+ * - pts coherence: apiUpdatesManager's processUpdate drops an
+ *   updateNewMessage whose pts does not continue updatesState.pts (a hole
+ *   defers it to a difference that will never contain it). All local pts
+ *   values therefore come from ONE counter in the dataset's meta store:
+ *   updates.getState returns it, every message-producing handler takes
+ *   ++counter with pts_count 1, getPeerDialogs reports it as state.pts
+ *   (reloadConversation retries forever if it differs), readHistory
+ *   echoes it with pts_count 0. The counter is cached in memory after the
+ *   first read so increments are synchronous and race-free; the meta
+ *   store is the persistent copy.
+ * - Pseudo-methods in the `localMode.*` namespace (NOT real MTProto
+ *   methods): the phase-2B UI reaches them through a manager wrapper with
+ *   a cast, the same invokeApi funnel and local branch serve them:
+ *   localMode.createContact, localMode.setUserPremium,
+ *   localMode.injectPeerMessage. See the phase-2 report.
  */
 
-import type {Config, User} from '@layer';
+import type {Chat, Config, Update, User} from '@layer';
 import deferredPromise, {CancellablePromise} from '@helpers/cancellablePromise';
 import makeError from '@helpers/makeError';
 import tsNow from '@helpers/tsNow';
 import {logger} from '@lib/logger';
-import {LOCAL_SELF_USER_ID, isLocalUserId} from '@lib/localMode/constants';
-import {LocalDb} from '@lib/localMode/localDb';
-import {buildSelfUser, buildSelfUsersUserFull, buildUserFull} from '@lib/localMode/selfUser';
+import {
+  LOCAL_CHAT_ID_BASE,
+  LOCAL_FILE_ID_BASE,
+  LOCAL_FILE_SEQ_START,
+  LOCAL_CHAT_SEQ_START,
+  LOCAL_ID_BASE,
+  LOCAL_SELF_USER_ID,
+  LOCAL_USER_SEQ_START,
+  isLocalUserId
+} from '@lib/localMode/constants';
+import {
+  LocalDb,
+  LocalContactIdsRecord,
+  LocalCountersRecord,
+  LocalDialogRecord,
+  LocalMessageRecord
+} from '@lib/localMode/localDb';
+import {buildLocalChat, buildLocalUser, buildSelfUser, buildUserFull} from '@lib/localMode/selfUser';
 
 const log = logger('LOCAL-API');
 
@@ -38,6 +87,124 @@ const log = logger('LOCAL-API');
 export function isLocalModeId(id: number | string | undefined | null): boolean {
   return isLocalUserId(id);
 }
+
+// * --- pipeline hooks (registered by ApiManager, see the header) ---
+
+export type LocalModeHooks = {
+  processLocalUpdate: (update: Update) => void,
+  reloadConversation: (peerId: number) => Promise<any> | void
+};
+
+let localHooks: LocalModeHooks | undefined;
+
+export function setLocalModeHooks(hooks: LocalModeHooks) {
+  localHooks = hooks;
+}
+
+function notImplementedError(method: string) {
+  const error = makeError('LOCAL_MODE_NOT_IMPLEMENTED' as ErrorType, `Local mode: unhandled method ${method}`);
+  error.code = 400;
+  return error;
+}
+
+function badRequestError(type: string, message: string) {
+  const error = makeError(type as ErrorType, message);
+  error.code = 400;
+  return error;
+}
+
+// * --- counters: in-memory runtime copy over the meta store record ---
+
+let countersPromise: Promise<LocalCountersRecord> | undefined;
+let countersCache: LocalCountersRecord | undefined;
+
+function ensureCounters(): Promise<LocalCountersRecord> {
+  return countersPromise ??= (async() => {
+    const stored = await LocalDb.get<LocalCountersRecord>('meta', 'counters');
+    countersCache = stored || {
+      key: 'counters',
+      userSeq: LOCAL_USER_SEQ_START,
+      chatSeq: LOCAL_CHAT_SEQ_START,
+      fileSeq: LOCAL_FILE_SEQ_START,
+      pts: 1
+    };
+    if(!stored) {
+      await LocalDb.put('meta', countersCache);
+    }
+    return countersCache;
+  })().catch((err) => {
+    countersPromise = undefined;
+    throw err;
+  });
+}
+
+function persistCounters() {
+  if(countersCache) {
+    LocalDb.put('meta', {...countersCache}).catch(() => {});
+  }
+}
+
+async function nextUserId(): Promise<number> {
+  const counters = await ensureCounters();
+  const seq = counters.userSeq;
+  counters.userSeq = seq + 1;
+  persistCounters();
+  return LOCAL_ID_BASE + seq;
+}
+
+async function nextChatId(): Promise<number> {
+  const counters = await ensureCounters();
+  const seq = counters.chatSeq;
+  counters.chatSeq = seq + 1;
+  persistCounters();
+  return LOCAL_CHAT_ID_BASE + seq;
+}
+
+async function nextFileId(): Promise<number> {
+  const counters = await ensureCounters();
+  const seq = counters.fileSeq;
+  counters.fileSeq = seq + 1;
+  persistCounters();
+  return LOCAL_FILE_ID_BASE + seq;
+}
+
+/** Advance the shared pts sequence (see the header for why it is shared). */
+async function nextPts(): Promise<number> {
+  const counters = await ensureCounters();
+  counters.pts += 1;
+  persistCounters();
+  return counters.pts;
+}
+
+async function currentPts(): Promise<number> {
+  const counters = await ensureCounters();
+  return counters.pts;
+}
+
+// * --- contact id set (meta store, in-memory cached) ---
+
+let contactIdsPromise: Promise<Set<number>> | undefined;
+let contactIdsCache: Set<number> | undefined;
+
+function ensureContactIds(): Promise<Set<number>> {
+  return contactIdsPromise ??= (async() => {
+    const stored = await LocalDb.get<LocalContactIdsRecord>('meta', 'contactIds');
+    contactIdsCache = new Set(stored?.ids || []);
+    return contactIdsCache;
+  })().catch((err) => {
+    contactIdsPromise = undefined;
+    throw err;
+  });
+}
+
+function persistContactIds() {
+  if(contactIdsCache) {
+    const record: LocalContactIdsRecord = {key: 'contactIds', ids: [...contactIdsCache]};
+    LocalDb.put('meta', record).catch(() => {});
+  }
+}
+
+// * --- self seed ---
 
 let selfSeededPromise: Promise<void> | undefined;
 
@@ -57,6 +224,8 @@ function ensureSelfInDb(): Promise<void> {
 function nowDate(): number {
   return tsNow(true);
 }
+
+// * --- fake config (phase 1, unchanged) ---
 
 function buildConfig(): Config.config {
   const now = nowDate();
@@ -100,6 +269,8 @@ function buildConfig(): Config.config {
   };
 }
 
+// * --- peer conversion (mirrors appPeersManager.getOutputPeer / getPeerId) ---
+
 function inputUserToId(input: any): number | undefined {
   if(!input) return undefined;
   if(input._ === 'inputUserSelf') return LOCAL_SELF_USER_ID;
@@ -107,18 +278,444 @@ function inputUserToId(input: any): number | undefined {
   return undefined;
 }
 
-function inputPeerToUserId(input: any): number | undefined {
+/** InputPeer -> peerId, following getPeerId: users positive, chats negative. */
+function inputPeerToPeerId(input: any): number | undefined {
   if(!input) return undefined;
-  if(input._ === 'inputPeerSelf') return LOCAL_SELF_USER_ID;
-  if(input._ === 'inputPeerUser' || input._ === 'inputPeerUserFromMessage') return +input.user_id;
-  return undefined;
+  switch(input._) {
+    case 'inputPeerSelf':
+      return LOCAL_SELF_USER_ID;
+    case 'inputPeerUser':
+    case 'inputPeerUserFromMessage':
+      return +input.user_id;
+    case 'inputPeerChat':
+      return -Math.abs(+input.chat_id);
+    case 'inputPeerChannel':
+    case 'inputPeerChannelFromMessage':
+      return -Math.abs(+input.channel_id);
+    default:
+      return undefined;
+  }
 }
+
+/** peerId -> output Peer; a negative peerId is a peerChannel only when the
+ * stored chat object is a channel (getOutputPeer decides the same way). */
+async function outputPeer(peerId: number): Promise<any> {
+  if(peerId >= 0) {
+    return {_: 'peerUser', user_id: peerId};
+  }
+
+  const chatId = Math.abs(peerId);
+  const chat = await LocalDb.get<any>('chats', chatId);
+  return chat?._ === 'channel' ?
+    {_: 'peerChannel', channel_id: chatId} :
+    {_: 'peerChat', chat_id: chatId};
+}
+
+function peerUserPeer(userId: number): any {
+  return {_: 'peerUser', user_id: userId};
+}
+
+// * --- dataset access helpers ---
 
 async function resolveUser(id: number | undefined): Promise<User.user | undefined> {
   if(id === undefined) return undefined;
-  if(id === LOCAL_SELF_USER_ID) return buildSelfUser();
-  return LocalDb.get<User.user>('users', id);
+  // * the stored object wins (phase 2B may have set a photo / premium on
+  // * self); the canonical builder is only the first-run fallback
+  const stored = await LocalDb.get<User.user>('users', id);
+  if(stored) {
+    return stored;
+  }
+  return id === LOCAL_SELF_USER_ID ? buildSelfUser() : undefined;
 }
+
+async function resolveChat(id: number | undefined): Promise<Chat.chat | Chat.channel | undefined> {
+  if(id === undefined) return undefined;
+  return LocalDb.get<any>('chats', id);
+}
+
+/** All dataset peers; the local dataset is small by construction, and
+ * saveApiResult dedups — handlers attach these to composite results so the
+ * native pipeline can resolve every referenced peer. */
+async function datasetPeers(): Promise<{users: User.user[], chats: any[]}> {
+  const [users, chats] = await Promise.all([
+    LocalDb.getAll<User.user>('users'),
+    LocalDb.getAll<any>('chats')
+  ]);
+  return {users, chats};
+}
+
+function phoneDigits(phone: string | undefined): string {
+  return (phone || '').replace(/\D/g, '');
+}
+
+async function findUserByPhone(phone: string): Promise<User.user | undefined> {
+  const digits = phoneDigits(phone);
+  if(!digits) return undefined;
+  const users = await LocalDb.getAll<User.user>('users');
+  return users.find((user) => user.id !== LOCAL_SELF_USER_ID && phoneDigits(user.phone) === digits);
+}
+
+// * --- messages & dialogs in the dataset ---
+
+const lastMessageIdByPeer = new Map<number, number>();
+
+/** Per-peer monotonically increasing message id (design doc §3.2). The
+ * in-memory map is the runtime authority; the messages store re-seeds it
+ * after a worker restart. */
+async function nextMessageId(peerId: number): Promise<number> {
+  const known = lastMessageIdByPeer.get(peerId);
+  if(known !== undefined) {
+    const next = known + 1;
+    lastMessageIdByPeer.set(peerId, next);
+    return next;
+  }
+
+  const records = await LocalDb.getMessagesByPeer(peerId);
+  const max = records.reduce((acc, record) => Math.max(acc, record.id), 0);
+  const next = max + 1;
+  lastMessageIdByPeer.set(peerId, next);
+  return next;
+}
+
+async function ensureDialogRecord(peerId: number, date: number): Promise<LocalDialogRecord> {
+  const existing = await LocalDb.get<LocalDialogRecord>('dialogs', peerId);
+  if(existing) {
+    return existing;
+  }
+
+  const record: LocalDialogRecord = {
+    peerId,
+    topMessageId: 0,
+    unreadCount: 0,
+    date,
+    readInboxMaxId: 0,
+    readOutboxMaxId: 0
+  };
+  await LocalDb.put('dialogs', record);
+  return record;
+}
+
+/** Persist a message and advance its dialog record in the same step — the
+ * two must never drift apart (that drift was the Android build's bug). */
+async function saveLocalMessage(
+  peerId: number,
+  message: any,
+  options?: {randomId?: string, countUnread?: boolean}
+): Promise<void> {
+  const prev = await ensureDialogRecord(peerId, message.date);
+
+  const record: LocalMessageRecord = {
+    key: LocalDb.messageKey(peerId, message.id),
+    peerId,
+    id: message.id,
+    message
+  };
+  if(options?.randomId !== undefined) {
+    record.randomId = options.randomId;
+  }
+  await LocalDb.put('messages', record);
+  lastMessageIdByPeer.set(peerId, Math.max(lastMessageIdByPeer.get(peerId) || 0, message.id));
+
+  const dialog: LocalDialogRecord = {
+    peerId,
+    topMessageId: message.id,
+    unreadCount: (prev.unreadCount || 0) + (options?.countUnread ? 1 : 0),
+    date: message.date,
+    readInboxMaxId: prev.readInboxMaxId || 0,
+    // * a peer that answers has seen our previous top message
+    readOutboxMaxId: options?.countUnread ?
+      Math.max(prev.readOutboxMaxId || 0, prev.topMessageId || 0) :
+      (prev.readOutboxMaxId || 0)
+  };
+  await LocalDb.put('dialogs', dialog);
+}
+
+/** Build a TL Message.message for the dataset. `peer` is the output Peer of
+ * the conversation; `fromId` the author's user id. */
+function buildTextMessage(options: {
+  id: number,
+  peer: any,
+  fromId: number,
+  out: boolean,
+  date: number,
+  text: string,
+  entities?: any[],
+  replyTo?: any,
+  silent?: boolean
+}): any {
+  const pFlags: any = {};
+  if(options.out) pFlags.out = true;
+  if(options.silent) pFlags.silent = true;
+
+  const message: any = {
+    _: 'message',
+    pFlags,
+    id: options.id,
+    from_id: peerUserPeer(options.fromId),
+    peer_id: options.peer,
+    date: options.date,
+    message: options.text
+  };
+
+  if(options.entities?.length) {
+    message.entities = options.entities;
+  }
+
+  if(options.replyTo) {
+    message.reply_to = options.replyTo;
+  }
+
+  return message;
+}
+
+/** Convert the API-level InputReplyTo of a send call into the
+ * MessageReplyHeader stored on the message itself. */
+function inputReplyToHeader(replyTo: any): any {
+  if(!replyTo) return undefined;
+  if(replyTo._ === 'inputReplyToMessage' && replyTo.reply_to_msg_id) {
+    return {
+      _: 'messageReplyHeader',
+      pFlags: {},
+      reply_to_msg_id: replyTo.reply_to_msg_id
+    };
+  }
+  return undefined;
+}
+
+// * --- TL Dialog assembly from dialog records ---
+
+function buildTlDialog(record: LocalDialogRecord, peer: any): any {
+  const topMessageId = record.topMessageId || 0;
+  return {
+    _: 'dialog',
+    pFlags: {},
+    peer,
+    top_message: topMessageId,
+    read_inbox_max_id: record.readInboxMaxId ?? Math.max(0, topMessageId - (record.unreadCount || 0)),
+    read_outbox_max_id: record.readOutboxMaxId || 0,
+    unread_count: record.unreadCount || 0,
+    unread_mentions_count: 0,
+    unread_reactions_count: 0,
+    unread_poll_votes_count: 0,
+    notify_settings: {_: 'peerNotifySettings'}
+  };
+}
+
+async function loadDialogEntries(): Promise<{record: LocalDialogRecord, dialog: any, topMessage?: any}[]> {
+  const records = await LocalDb.getAll<LocalDialogRecord>('dialogs');
+  records.sort((a, b) => (b.date - a.date) || (b.topMessageId - a.topMessageId) || (a.peerId - b.peerId));
+
+  const entries = await Promise.all(records.map(async(record) => {
+    const peer = await outputPeer(record.peerId);
+    let topMessage: any;
+    if(record.topMessageId) {
+      const stored = await LocalDb.get<LocalMessageRecord>('messages', LocalDb.messageKey(record.peerId, record.topMessageId));
+      topMessage = stored?.message;
+    }
+    return {record, dialog: buildTlDialog(record, peer), topMessage};
+  }));
+
+  return entries;
+}
+
+/** Push a dataset dialog into the open chat list through the native path
+ * (reloadConversation -> messages.getPeerDialogs -> applyDialogs) — the
+ * same thing that happens when a message arrives from an unknown dialog. */
+function materializeDialog(peerId: number) {
+  if(!localHooks?.reloadConversation) {
+    return;
+  }
+
+  try {
+    const result = localHooks.reloadConversation(peerId);
+    if(result && typeof (result as any).catch === 'function') {
+      (result as any).catch(() => {});
+    }
+  } catch(err) {
+    log.warn('reloadConversation failed', peerId, err);
+  }
+}
+
+// * --- contact creation core (importContacts + localMode.createContact) ---
+
+/**
+ * Create (or re-use, by phone) a local contact: user object in the users
+ * store, membership in the contact id set, and an (empty) dialog record —
+ * the three writes that together make the contact real. Materializing the
+ * dialog in the open chat list is the caller's job (materializeDialog),
+ * because only some entry points want it.
+ */
+async function createLocalContact(options: {
+  firstName: string,
+  lastName?: string,
+  phone?: string,
+  premium?: boolean,
+  photoFileId?: number
+}): Promise<{user: User.user, created: boolean}> {
+  await ensureSelfInDb();
+
+  if(options.phone) {
+    const existing = await findUserByPhone(options.phone);
+    if(existing) {
+      const contactIds = await ensureContactIds();
+      if(!contactIds.has(existing.id)) {
+        contactIds.add(existing.id);
+        persistContactIds();
+      }
+      await ensureDialogRecord(existing.id, nowDate());
+      return {user: existing, created: false};
+    }
+  }
+
+  const id = await nextUserId();
+  const user = buildLocalUser({
+    id,
+    firstName: options.firstName,
+    lastName: options.lastName,
+    phone: options.phone,
+    premium: options.premium,
+    photoFileId: options.photoFileId
+  });
+  await LocalDb.put('users', user);
+
+  const contactIds = await ensureContactIds();
+  contactIds.add(id);
+  persistContactIds();
+
+  await ensureDialogRecord(id, nowDate());
+  return {user, created: true};
+}
+
+// * --- the peer-reply channel (design doc §3.3) ---
+
+/**
+ * Inject a message as if the peer sent it: persisted to the dataset first,
+ * then fed through processLocalUpdate(updateNewMessage) — the exact path a
+ * real incoming message takes, so the bubble, the dialog's top message and
+ * the unread counter all move natively.
+ *
+ * For a group peer (peerId < 0) `options.fromId` must name the authoring
+ * member; for a user peer it defaults to the peer itself.
+ *
+ * Before dispatching, the conversation is reloaded once so the peer's user
+ * object is guaranteed to sit in the render caches — processUpdate drops a
+ * message update whose author/peer it does not know ('not enough data')
+ * and would leave the message in the dataset but off screen. The reload
+ * is raced against a timeout so an injection can never hang.
+ */
+export async function injectPeerMessage(
+  peerId: number,
+  text: string,
+  options?: {fromId?: number, date?: number, entities?: any[]}
+): Promise<any> {
+  await ensureSelfInDb();
+
+  const fromId = options?.fromId ?? (peerId > 0 ? peerId : undefined);
+  if(fromId === undefined) {
+    throw badRequestError('LOCAL_MODE_FROM_REQUIRED', 'Local mode: a group message needs an author (options.fromId)');
+  }
+
+  const message = buildTextMessage({
+    id: await nextMessageId(peerId),
+    peer: await outputPeer(peerId),
+    fromId,
+    out: false,
+    date: options?.date ?? nowDate(),
+    text,
+    entities: options?.entities
+  });
+
+  await saveLocalMessage(peerId, message, {countUnread: fromId !== LOCAL_SELF_USER_ID});
+
+  if(localHooks?.reloadConversation) {
+    try {
+      await Promise.race([
+        Promise.resolve(localHooks.reloadConversation(peerId)).catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 1500))
+      ]);
+    } catch(err) {}
+  }
+
+  const pts = await nextPts();
+  localHooks?.processLocalUpdate({
+    _: 'updateNewMessage',
+    message,
+    pts,
+    pts_count: 1
+  } as Update.updateNewMessage);
+
+  return message;
+}
+
+// * --- avatar file data layer (design doc §4; the picking UI is phase 2B) ---
+
+/** Store a local file body and return its file id (files store key). */
+export async function putLocalFile(bytes: ArrayBuffer | Uint8Array, mime: string): Promise<number> {
+  const id = await nextFileId();
+  const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes.slice(0));
+  await LocalDb.put('files', {
+    id,
+    mime,
+    bytes: copy.buffer,
+    size: copy.byteLength,
+    mtime: nowDate()
+  });
+  return id;
+}
+
+/** Point a peer's stored photo at a local file (or clear it with
+ * `undefined`). Only the dataset changes here; refreshing the rendered
+ * peer object afterwards is the caller's job (a getUsers/getDialogs round
+ * or saveApiUser via the pipeline — phase 2B). */
+export async function setPeerPhotoFile(peerId: number, fileId: number | undefined): Promise<void> {
+  if(peerId >= 0) {
+    const user = await resolveUser(peerId);
+    if(!user) return;
+
+    if(fileId === undefined) {
+      delete user.photo;
+    } else {
+      user.photo = {
+        _: 'userProfilePhoto',
+        pFlags: {},
+        photo_id: fileId,
+        dc_id: 2
+      };
+    }
+    await LocalDb.put('users', user);
+    return;
+  }
+
+  const chat = await resolveChat(Math.abs(peerId));
+  if(!chat) return;
+
+  chat.photo = fileId === undefined ? {
+    _: 'chatPhotoEmpty'
+  } : {
+    _: 'chatPhoto',
+    pFlags: {},
+    photo_id: fileId,
+    dc_id: 2
+  };
+  await LocalDb.put('chats', chat);
+}
+
+function storageFileType(mime: string): any {
+  switch(mime) {
+    case 'image/jpeg':
+      return {_: 'storage.fileJpeg'};
+    case 'image/png':
+      return {_: 'storage.filePng'};
+    case 'image/gif':
+      return {_: 'storage.fileGif'};
+    case 'image/webp':
+      return {_: 'storage.fileWebp'};
+    default:
+      return {_: 'storage.fileUnknown'};
+  }
+}
+
+// * --- handler table ---
 
 type LocalHandler = (params: any) => Promise<any> | any;
 
@@ -144,12 +741,28 @@ const handlers: {[method: string]: LocalHandler} = {
     nearest_dc: 2
   }),
 
+  // * getPeerColors/getPeerProfileColors are consumed through
+  // * invokeApiCacheable and cast straight to help.peerColors
+  // * (apiManagerMethods.ts) — an empty color set is the whole contract.
+  'help.getPeerColors': () => ({
+    _: 'help.peerColors',
+    hash: 0,
+    colors: []
+  }),
+
+  'help.getPeerProfileColors': () => ({
+    _: 'help.peerColors',
+    hash: 0,
+    colors: []
+  }),
+
   // * --- boot-critical: updates sync (design doc §2.3) ---
-  // * attach() reads seq/pts/date off the result and persists them; on later
-  // * boots the stored pts makes it call getDifference instead.
-  'updates.getState': () => ({
+  // * attach() adopts seq/pts/date from getState wholesale when no state
+  // * was persisted, so returning the dataset's pts counter here re-aligns
+  // * the two after any state wipe (see the header's pts note).
+  'updates.getState': async() => ({
     _: 'updates.state',
-    pts: 1,
+    pts: await currentPts(),
     qts: 0,
     date: nowDate(),
     seq: 0,
@@ -174,24 +787,92 @@ const handlers: {[method: string]: LocalHandler} = {
   }),
 
   // * --- dialog list (design doc §3.1) ---
-  // * Phase 1: no dialogs yet, but users/chats are already served from the
-  // * dataset so saveApiResult seeds the render caches with self (design
-  // * doc §1.3, second safety net). TL Dialog objects are built from the
-  // * dialogs store in phase 2, once local peers exist.
-  'messages.getDialogs': async() => {
+  // * Assembled from the dataset's dialog records; users/chats ride along
+  // * so saveApiResult seeds the render caches (design doc §1.3). Offset
+  // * pagination follows the request's offset_peer: everything strictly
+  // * after that dialog in (date, topMessageId) order.
+  'messages.getDialogs': async(params) => {
     await ensureSelfInDb();
-    const [users, chats] = await Promise.all([
-      LocalDb.getAll<User.user>('users'),
-      LocalDb.getAll<any>('chats')
-    ]);
+    const {users, chats} = await datasetPeers();
+
+    if(params?.folder_id === 1) {
+      // * nothing is ever archived locally
+      return {
+        _: 'messages.dialogsSlice',
+        count: 0,
+        dialogs: [],
+        messages: [],
+        chats,
+        users
+      };
+    }
+
+    const entries = await loadDialogEntries();
+
+    let start = 0;
+    const offsetPeerId = inputPeerToPeerId(params?.offset_peer);
+    if(offsetPeerId) {
+      const idx = entries.findIndex((entry) => entry.record.peerId === offsetPeerId);
+      if(idx >= 0) {
+        start = idx + 1;
+      }
+    }
+
+    const limit = params?.limit || 100;
+    const page = entries.slice(start, start + limit);
 
     return {
       _: 'messages.dialogsSlice',
-      count: 0,
-      dialogs: [],
-      messages: [],
+      count: entries.length,
+      dialogs: page.map((entry) => entry.dialog),
+      messages: page.map((entry) => entry.topMessage).filter(Boolean),
       chats,
       users
+    };
+  },
+
+  // * Single-dialog reloads (reloadConversation). The returned state.pts
+  // * MUST equal apiUpdatesManager's current pts — reloadConversation
+  // * retries forever when it does not; the shared counter guarantees it.
+  'messages.getPeerDialogs': async(params) => {
+    await ensureSelfInDb();
+    const entries = await loadDialogEntries();
+    const byPeerId = new Map(entries.map((entry) => [entry.record.peerId, entry]));
+
+    const dialogs: any[] = [];
+    const messages: any[] = [];
+    for(const input of params?.peers || []) {
+      if(input?._ !== 'inputDialogPeer') {
+        continue;
+      }
+
+      const peerId = inputPeerToPeerId(input.peer);
+      const entry = peerId !== undefined ? byPeerId.get(peerId) : undefined;
+      if(entry) {
+        dialogs.push(entry.dialog);
+        if(entry.topMessage) {
+          messages.push(entry.topMessage);
+        }
+      }
+    }
+
+    const {users, chats} = await datasetPeers();
+    const unreadTotal = entries.reduce((acc, entry) => acc + (entry.record.unreadCount || 0), 0);
+
+    return {
+      _: 'messages.peerDialogs',
+      dialogs,
+      messages,
+      chats,
+      users,
+      state: {
+        _: 'updates.state',
+        pts: await currentPts(),
+        qts: 0,
+        date: nowDate(),
+        seq: 0,
+        unread_count: unreadTotal
+      }
     };
   },
 
@@ -199,6 +880,148 @@ const handlers: {[method: string]: LocalHandler} = {
     _: 'messages.savedDialogsNotModified',
     count: 0
   }),
+
+  // * Layer 233 has a single dialogFilters variant; the filters storage
+  // * reads `.filters` and `pFlags.tags_enabled` (storages/filters.ts).
+  'messages.getDialogFilters': () => ({
+    _: 'messages.dialogFilters',
+    pFlags: {},
+    filters: []
+  }),
+
+  // * --- contacts (design doc §2.3) ---
+  // * fillContacts (appUsersManager.ts) checks `result._ ===
+  // * 'contacts.contacts'`, saves result.users and pushes every
+  // * result.contacts[].user_id into the contacts list.
+  'contacts.getContacts': async() => {
+    await ensureSelfInDb();
+    const contactIds = await ensureContactIds();
+
+    const contacts: any[] = [];
+    const users: User.user[] = [];
+    for(const id of contactIds) {
+      if(id === LOCAL_SELF_USER_ID) {
+        continue;
+      }
+
+      const user = await resolveUser(id);
+      if(!user) {
+        continue;
+      }
+
+      contacts.push({_: 'contact', user_id: id, mutual: false});
+      users.push(user);
+    }
+
+    return {
+      _: 'contacts.contacts',
+      contacts,
+      saved_count: contacts.length,
+      users
+    };
+  },
+
+  // * The native "New Contact" popup (components/popups/createContact.tsx)
+  // * goes appUsersManager.importContact -> importContacts -> here, with
+  // * inputPhoneContact entries; the manager saves result.users and marks
+  // * every result.imported[].user_id as a contact. Local semantics: any
+  // * phone creates a contact (there is no server to be registered with);
+  // * re-importing the same phone re-uses the existing user.
+  'contacts.importContacts': async(params) => {
+    const imported: any[] = [];
+    const users: User.user[] = [];
+    const newPeerIds: number[] = [];
+
+    for(const input of params?.contacts || []) {
+      const {user, created} = await createLocalContact({
+        firstName: input.first_name || '',
+        lastName: input.last_name || undefined,
+        phone: input.phone || undefined
+      });
+
+      imported.push({_: 'importedContact', user_id: user.id, client_id: input.client_id});
+      users.push(user);
+      if(created) {
+        newPeerIds.push(user.id);
+      }
+    }
+
+    // * make the new dialogs appear in the already-open chat list
+    newPeerIds.forEach((peerId) => materializeDialog(peerId));
+
+    return {
+      _: 'contacts.importedContacts',
+      imported,
+      popular_invites: [],
+      retry_contacts: [],
+      users
+    };
+  },
+
+  // * appUsersManager.addContact (the edit-contact tab for an existing
+  // * peer) feeds the result through processUpdateMessage and then marks
+  // * the contact itself — an empty `updates` carrying the renamed user
+  // * is the whole contract. seq stays 0 so processUpdate never sees a
+  // * seq hole (see the header's pts note).
+  'contacts.addContact': async(params) => {
+    const userId = inputUserToId(params?.id);
+    const user = await resolveUser(userId);
+    if(userId === undefined || !user) {
+      throw badRequestError('USER_ID_INVALID', 'Local mode: addContact for an unknown user');
+    }
+
+    if(params.first_name) {
+      user.first_name = params.first_name;
+    }
+    if(params.last_name !== undefined) {
+      user.last_name = params.last_name || undefined;
+    }
+    if(params.phone) {
+      user.phone = params.phone;
+    }
+    await LocalDb.put('users', user);
+
+    const contactIds = await ensureContactIds();
+    contactIds.add(userId);
+    persistContactIds();
+
+    await ensureDialogRecord(userId, nowDate());
+    materializeDialog(userId);
+
+    return {
+      _: 'updates',
+      updates: [],
+      users: [user],
+      chats: [],
+      date: nowDate(),
+      seq: 0
+    };
+  },
+
+  // * Only the contact membership goes away; the dialog and its history
+  // * stay, exactly like the real deleteContacts.
+  'contacts.deleteContacts': async(params) => {
+    const contactIds = await ensureContactIds();
+    let changed = false;
+    for(const input of params?.id || []) {
+      const id = inputUserToId(input);
+      if(id !== undefined && contactIds.delete(id)) {
+        changed = true;
+      }
+    }
+    if(changed) {
+      persistContactIds();
+    }
+
+    return {
+      _: 'updates',
+      updates: [],
+      users: [],
+      chats: [],
+      date: nowDate(),
+      seq: 0
+    };
+  },
 
   // * --- users (design doc §1.3 / §2.3) ---
   // * getApiUsers maps params through getUserInput: self arrives as
@@ -217,15 +1040,9 @@ const handlers: {[method: string]: LocalHandler} = {
   'users.getFullUser': async(params) => {
     await ensureSelfInDb();
     const id = inputUserToId(params?.id);
-    if(id === LOCAL_SELF_USER_ID) {
-      return buildSelfUsersUserFull();
-    }
-
     const user = await resolveUser(id);
     if(!user) {
-      const error = makeError('USER_ID_INVALID' as ErrorType, 'Local mode: unknown user');
-      error.code = 400;
-      throw error;
+      throw badRequestError('USER_ID_INVALID', 'Local mode: unknown user');
     }
 
     return {
@@ -236,29 +1053,263 @@ const handlers: {[method: string]: LocalHandler} = {
     };
   },
 
-  // * --- second-line boot-adjacent shells (design doc §2.3, last row) ---
+  // * --- history (design doc §3.2) ---
+  // * Offset semantics as the real server (derived from
+  // * appMessagesManager.isHistoryResultEnd / mergeHistoryResult): the
+  // * anchor message sits at desc-index `idx`; the page starts at
+  // * idx + 1 + add_offset, so add_offset 0 excludes the anchor, -1 makes
+  // * it the first message of the page, and a negative add_offset pulls
+  // * that many newer messages in. offset_id_offset reports the page's
+  // * start index, which is what the end-detection math expects.
+  'messages.getHistory': async(params) => {
+    await ensureSelfInDb();
+    const peerId = inputPeerToPeerId(params?.peer);
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: getHistory without a peer');
+    }
+
+    const records = await LocalDb.getMessagesByPeer(peerId);
+    const all = records.map((record) => record.message).sort((a, b) => b.id - a.id);
+    const total = all.length;
+
+    const offsetId = params?.offset_id || 0;
+    const addOffset = params?.add_offset || 0;
+    const limit = params?.limit || 50;
+
+    let start: number;
+    if(offsetId) {
+      const idx = all.findIndex((message) => message.id === offsetId);
+      let pos: number;
+      if(idx >= 0) {
+        pos = idx + 1;
+      } else {
+        const insertion = all.findIndex((message) => message.id < offsetId);
+        pos = insertion >= 0 ? insertion : total;
+      }
+      start = pos + addOffset;
+    } else {
+      start = addOffset;
+    }
+    start = Math.min(Math.max(start, 0), total);
+
+    const {users, chats} = await datasetPeers();
+    return {
+      _: 'messages.messagesSlice',
+      pFlags: {},
+      count: total,
+      offset_id_offset: start,
+      messages: all.slice(start, start + limit),
+      topics: [],
+      chats,
+      users
+    };
+  },
+
+  // * --- sending (design doc §3.3) ---
+  // * The message is persisted first; the returned updateShortSentMessage
+  // * makes appMessagesManager convert its own pending bubble and feed
+  // * updateMessageID + updateNewMessage through processLocalUpdate, so
+  // * the bubble, the history and the dialog top all move natively.
+  // * A repeated random_id (a retried send) answers with the already
+  // * stored message instead of writing a duplicate.
+  'messages.sendMessage': async(params) => {
+    await ensureSelfInDb();
+    const peerId = inputPeerToPeerId(params?.peer);
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: sendMessage without a peer');
+    }
+
+    const randomId = params?.random_id !== undefined ? String(params.random_id) : undefined;
+    if(randomId !== undefined) {
+      const records = await LocalDb.getMessagesByPeer(peerId);
+      const existing = records.find((record) => record.randomId === randomId);
+      if(existing) {
+        return {
+          _: 'updateShortSentMessage',
+          pFlags: {out: true},
+          id: existing.id,
+          date: existing.message.date,
+          pts: await currentPts(),
+          pts_count: 1,
+          entities: existing.message.entities
+        };
+      }
+    }
+
+    const message = buildTextMessage({
+      id: await nextMessageId(peerId),
+      peer: await outputPeer(peerId),
+      fromId: LOCAL_SELF_USER_ID,
+      out: true,
+      date: nowDate(),
+      text: params?.message || '',
+      entities: params?.entities,
+      replyTo: inputReplyToHeader(params?.reply_to),
+      silent: !!params?.silent
+    });
+    await saveLocalMessage(peerId, message, {randomId});
+
+    return {
+      _: 'updateShortSentMessage',
+      pFlags: {out: true},
+      id: message.id,
+      date: message.date,
+      pts: await nextPts(),
+      pts_count: 1,
+      entities: params?.entities
+    };
+  },
+
+  // * appMessagesManager.readHistory feeds the result into an updatePts
+  // * local update; echoing the current counter with pts_count 0 keeps it
+  // * a no-op for the pts machine while the record is marked read here.
+  'messages.readHistory': async(params) => {
+    const peerId = inputPeerToPeerId(params?.peer);
+    if(peerId !== undefined) {
+      const record = await LocalDb.get<LocalDialogRecord>('dialogs', peerId);
+      if(record) {
+        record.unreadCount = 0;
+        record.readInboxMaxId = Math.max(record.readInboxMaxId || 0, params?.max_id || record.topMessageId || 0);
+        await LocalDb.put('dialogs', record);
+      }
+    }
+
+    return {
+      _: 'messages.affectedMessages',
+      pts: await currentPts(),
+      pts_count: 0
+    };
+  },
+
+  // * --- basic groups (design doc §3; newGroup.tsx's default path is
+  // * appChatsManager.createChat -> messages.createChat) ---
+  // * The manager reads result.updates, processes it (which saves the
+  // * chat from updates.chats first) and takes chats[0].id as the new
+  // * chat id. The chatCreate service message is message #1 of the group,
+  // * written to the dataset like any other message; the dialog itself
+  // * materializes when onUpdateNewMessage finds no dialog and reloads
+  // * the conversation through getPeerDialogs.
+  'messages.createChat': async(params) => {
+    await ensureSelfInDb();
+
+    const memberUsers: User.user[] = [];
+    for(const input of params?.users || []) {
+      const id = inputUserToId(input);
+      if(id === undefined || id === LOCAL_SELF_USER_ID) {
+        continue;
+      }
+
+      const user = await resolveUser(id);
+      if(user) {
+        memberUsers.push(user);
+      }
+    }
+
+    const chatId = await nextChatId();
+    const chat = buildLocalChat({
+      id: chatId,
+      title: params?.title || '',
+      participantsCount: memberUsers.length + 1
+    });
+    await LocalDb.put('chats', chat);
+
+    const peerId = -chatId;
+    const date = nowDate();
+    const serviceMessage: any = {
+      _: 'messageService',
+      pFlags: {out: true},
+      id: await nextMessageId(peerId),
+      from_id: peerUserPeer(LOCAL_SELF_USER_ID),
+      peer_id: {_: 'peerChat', chat_id: chatId},
+      date,
+      action: {
+        _: 'messageActionChatCreate',
+        title: chat.title,
+        users: memberUsers.map((user) => user.id)
+      }
+    };
+    await saveLocalMessage(peerId, serviceMessage);
+
+    const self = await resolveUser(LOCAL_SELF_USER_ID);
+    return {
+      _: 'messages.invitedUsers',
+      updates: {
+        _: 'updates',
+        updates: [{
+          _: 'updateNewMessage',
+          message: serviceMessage,
+          pts: await nextPts(),
+          pts_count: 1
+        }],
+        users: [self, ...memberUsers],
+        chats: [chat],
+        date,
+        seq: 0
+      },
+      missing_invitees: []
+    };
+  },
+
+  // * --- avatar downloads (design doc §4, scheme A) ---
+  // * apiFileManager asks for offset/limit slices and concatenates them;
+  // * for peer photos the size is unknown to it, so the first slice
+  // * (512KB part) is already treated as the whole file. Slicing strictly
+  // * by offset/limit is therefore the complete contract here. Other
+  // * location kinds (documents, photo messages) belong to the media
+  // * phase and stay unimplemented for now.
+  'upload.getFile': async(params) => {
+    const location = params?.location;
+    if(location?._ === 'inputPeerPhotoFileLocation') {
+      const file = await LocalDb.get<any>('files', +location.photo_id);
+      if(!file) {
+        throw badRequestError('FILE_ID_INVALID', 'Local mode: unknown local file');
+      }
+
+      const offset = params?.offset || 0;
+      const limit = params?.limit || file.size;
+      const bytes = new Uint8Array(file.bytes).subarray(offset, offset + limit);
+      return {
+        _: 'upload.file',
+        type: storageFileType(file.mime),
+        mtime: file.mtime,
+        bytes
+      };
+    }
+
+    log.warn('unhandled getFile location', location?._);
+    throw notImplementedError('upload.getFile');
+  },
+
+  // * --- second-line shells (design doc §2.3, last row) ---
   'account.getNotifySettings': () => ({
     _: 'peerNotifySettings'
   }),
 
   'messages.getPeerSettings': async(params) => {
-    const user = await resolveUser(inputPeerToUserId(params?.peer));
+    const peerId = inputPeerToPeerId(params?.peer);
+    const user = peerId !== undefined && peerId >= 0 ? await resolveUser(peerId) : undefined;
+    const chat = peerId !== undefined && peerId < 0 ? await resolveChat(Math.abs(peerId)) : undefined;
     return {
       _: 'messages.peerSettings',
       settings: {_: 'peerSettings', pFlags: {}},
-      chats: [],
+      chats: chat ? [chat] : [],
       users: user ? [user] : []
     };
   },
 
   'account.updateStatus': () => true,
 
+  // * Web Push registration (pushSingleManager) — locally a no-op success
+  'account.registerDevice': () => true,
+  'account.unregisterDevice': () => true,
+
   // * a stray logOut must not explode; it never gets a 401 from us either
   'auth.logOut': () => true,
 
-  // * --- language pack: stay on the bundled English pack in phase 1 ---
+  // * --- language pack: stay on the bundled English pack for now ---
   // * Layer 233 has a single LangPackDifference variant (no Empty /
   // * NotModified), so an empty difference is expressed with strings: [].
+  // * The bundled zh-hans pack is a later phase (design doc §6).
   'langpack.getDifference': (params) => ({
     _: 'langPackDifference',
     lang_code: params?.lang_code,
@@ -268,7 +1319,70 @@ const handlers: {[method: string]: LocalHandler} = {
   }),
 
   'langpack.getLanguages': () => [],
-  'langpack.getStrings': () => []
+  'langpack.getStrings': () => [],
+
+  // * --- localMode.* pseudo-methods (phase-2B UI surface, see header) ---
+  'localMode.createContact': async(params) => {
+    let photoFileId: number | undefined = params?.photo_file_id;
+    if(params?.photo && photoFileId === undefined) {
+      photoFileId = await putLocalFile(params.photo.bytes, params.photo.mime || 'image/jpeg');
+    }
+
+    const {user, created} = await createLocalContact({
+      firstName: params?.first_name || '',
+      lastName: params?.last_name || undefined,
+      phone: params?.phone || undefined,
+      premium: !!params?.premium,
+      photoFileId
+    });
+
+    if(created) {
+      materializeDialog(user.id);
+    }
+
+    return user;
+  },
+
+  'localMode.setUserPremium': async(params) => {
+    const user = await resolveUser(params?.user_id !== undefined ? +params.user_id : undefined);
+    if(!user) {
+      throw badRequestError('USER_ID_INVALID', 'Local mode: setUserPremium for an unknown user');
+    }
+
+    if(params?.premium) {
+      user.pFlags.premium = true;
+    } else {
+      delete user.pFlags.premium;
+    }
+    await LocalDb.put('users', user);
+    return user;
+  },
+
+  'localMode.setPeerPhoto': async(params) => {
+    const peerId = params?.peer_id !== undefined ? +params.peer_id : undefined;
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: setPeerPhoto without a peer');
+    }
+
+    let fileId: number | undefined;
+    if(params?.photo) {
+      fileId = await putLocalFile(params.photo.bytes, params.photo.mime || 'image/jpeg');
+    }
+    await setPeerPhotoFile(peerId, fileId);
+    return fileId ?? 0;
+  },
+
+  'localMode.injectPeerMessage': async(params) => {
+    const peerId = params?.peer_id !== undefined ? +params.peer_id : undefined;
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: injectPeerMessage without a peer');
+    }
+
+    return injectPeerMessage(peerId, params?.message || '', {
+      fromId: params?.from_id !== undefined ? +params.from_id : undefined,
+      entities: params?.entities
+    });
+  }
 };
 
 async function handleLocalApiCall(method: string, params: any): Promise<any> {
@@ -280,9 +1394,7 @@ async function handleLocalApiCall(method: string, params: any): Promise<any> {
   // * Fallback (design doc §2.3): log loudly, reject with a plain 400 —
   // * NEVER 401/406, see the red line in the header.
   log.warn('unhandled method', method, params ? Object.keys(params) : params);
-  const error = makeError('LOCAL_MODE_NOT_IMPLEMENTED' as ErrorType, `Local mode: unhandled method ${method}`);
-  error.code = 400;
-  throw error;
+  throw notImplementedError(method);
 }
 
 /**

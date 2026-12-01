@@ -1,0 +1,70 @@
+@use "../../shared" as *;
+
+// * Local mode (PC offline build): the local assistant popup. All base
+// * metrics (width, header, primary buttons, input fields, the name
+// * fields layout) come from .popup-create-contact, which the popup
+// * element also carries — this partial only adds what the three-section
+// * layout needs on top of it.
+.popup-local-assistant {
+  .local-mode-section-title {
+    margin-top: 1.5rem;
+    font-size: 1rem;
+    font-weight: 500;
+    color: var(--primary-text-color);
+  }
+
+  .popup-header + .local-mode-section-title {
+    margin-top: .5rem;
+  }
+
+  // * the avatar circle sits where .popup-create-contact puts its
+  // * .avatar-placeholder (the name-fields block is position: relative
+  // * and padded for exactly this box); the wrap adds the click target
+  // * and the picked-image preview on top of the native avatar element
+  .local-mode-avatar-wrap {
+    position: absolute;
+    inset-inline-start: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 100px;
+    height: 100px;
+    cursor: pointer;
+  }
+
+  .local-mode-avatar-preview {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    border-radius: 50%;
+    pointer-events: none;
+  }
+
+  .local-mode-toggle-row {
+    display: flex;
+    align-items: center;
+    gap: .75rem;
+    margin-top: 1rem;
+  }
+
+  .local-mode-action {
+    width: 100%;
+    height: 2.5rem;
+    margin-top: 1rem;
+    padding: 0 1.375rem;
+    border-radius: $border-radius-medium;
+    text-transform: uppercase;
+  }
+
+  .local-mode-reply-target {
+    margin-top: .5rem;
+    font-weight: 500;
+    color: var(--primary-text-color);
+  }
+
+  .local-mode-hint {
+    margin-top: .5rem;
+    color: var(--secondary-text-color);
+  }
+}

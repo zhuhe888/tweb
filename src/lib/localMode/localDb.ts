@@ -31,7 +31,38 @@
  * - files:    local file bodies {id, mime, bytes: ArrayBuffer, size, mtime},
  *             keyPath 'id' — avatar originals served by the upload.getFile
  *             handler (design doc §4, scheme A)
+ *
+ * Open hardening (phase-2A fix): the open request carries an onblocked
+ * logger and a hard timeout, and every connection we hand out closes
+ * itself on versionchange. An IndexedDB upgrade (v1 -> v2 here) waits
+ * for every older-version connection to close; a connection opened by
+ * an older build — e.g. a phase-1 tab of the same origin still alive in
+ * the browser, whose localDb set no versionchange handler — therefore
+ * blocked the v2 open forever, the cached open promise never settled,
+ * and every dataset-backed handler hung with it (the add-contact popup
+ * sat grey and silent: no resolve, no reject, no write). Now a blocked
+ * open fails loudly after DB_OPEN_TIMEOUT_MS with a plain 400-shaped
+ * error (never 401/406 — see the red line in localApi.ts), the cached
+ * promise is forgotten so the next call retries, and our own
+ * connections can never block the next build's upgrade the same way.
  */
+
+import makeError from '@helpers/makeError';
+import {logger} from '@lib/logger';
+
+const log = logger('LOCAL-DB');
+
+/** A healthy local open (create or upgrade) settles in milliseconds;
+ * anything beyond this is a blocked versionchange, not a slow disk. */
+const DB_OPEN_TIMEOUT_MS = 5000;
+
+function dbBlockedError() {
+  const error = makeError('LOCAL_DB_BLOCKED' as ErrorType, 'Local mode: the local database could not be opened (blocked or timed out)');
+  // * a plain 400: ApiManager's rejectPromise must never mistake a local
+  // * storage problem for a dead session (401/406 would log the seed out)
+  error.code = 400;
+  return error;
+}
 
 const DB_NAME = 'tweb-local-mode';
 const DB_VERSION = 2;
@@ -91,8 +122,43 @@ export type LocalContactIdsRecord = {
 let dbPromise: Promise<IDBDatabase> | undefined;
 
 function openDb(): Promise<IDBDatabase> {
-  return dbPromise ??= new Promise<IDBDatabase>((resolve, reject) => {
+  if(dbPromise) {
+    return dbPromise;
+  }
+
+  const promise = new Promise<IDBDatabase>((resolve, reject) => {
+    let settled = false;
+
+    const forget = () => {
+      if(dbPromise === promise) {
+        dbPromise = undefined;
+      }
+    };
+
+    const fail = (err: any) => {
+      if(settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      forget();
+      reject(err);
+    };
+
+    // * The watchdog for the blocked-upgrade case described in the file
+    // * header: onblocked alone does not settle anything (the blocker
+    // * may still close in time), so the timeout is what turns an
+    // * endless silent wait into a loud, retryable failure.
+    const timer = setTimeout(() => {
+      log.error('opening the local database timed out — a stale connection from another tab or an older build is probably blocking the upgrade');
+      fail(dbBlockedError());
+    }, DB_OPEN_TIMEOUT_MS);
+
     const request = indexedDB.open(DB_NAME, DB_VERSION);
+
+    request.onblocked = () => {
+      log.warn('opening the local database is blocked by another connection (version upgrade pending)');
+    };
 
     request.onupgradeneeded = () => {
       const db = request.result;
@@ -117,9 +183,36 @@ function openDb(): Promise<IDBDatabase> {
       }
     };
 
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      if(settled) {
+        // * this attempt already timed out and was forgotten; do not
+        // * leak a connection nobody is waiting for (an idle open
+        // * connection is exactly what blocks future upgrades)
+        db.close();
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+
+      // * Never be the connection that blocks the NEXT upgrade (the
+      // * phase-1 build was, for this one): when another tab or worker
+      // * asks for a higher version, close and forget this connection
+      // * so its open can proceed — and so our next call reopens at the
+      // * new version instead of running on a dead handle.
+      db.onversionchange = () => {
+        db.close();
+        forget();
+      };
+
+      resolve(db);
+    };
+
+    request.onerror = () => fail(request.error);
   });
+
+  dbPromise = promise;
+  return promise;
 }
 
 function runRequest<T>(request: IDBRequest<T>): Promise<T> {

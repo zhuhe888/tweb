@@ -1402,11 +1402,34 @@ async function handleLocalApiCall(method: string, params: any): Promise<any> {
  * Returns a CancellablePromise like the real invokeApi; the local answer is
  * produced without any networker, so cancellation is a no-op concept here.
  */
+/** A local call is answered from the on-device dataset and must settle
+ * almost immediately; one that is still pending after this long is a
+ * defect (the phase-2A add-contact hang), so it is logged loudly. The
+ * watchdog only logs — rejecting here could double-apply a call that
+ * completes a moment later; the hard failure for the one known hang
+ * source lives in localDb's open timeout. */
+const LOCAL_CALL_WATCHDOG_MS = 10000;
+
 export function invokeLocalApi(method: string, params: any, options?: any): CancellablePromise<any> {
   const deferred = deferredPromise<any>();
+  let settled = false;
+  const watchdog = setTimeout(() => {
+    if(!settled) {
+      log.error('local call has not settled', method);
+    }
+  }, LOCAL_CALL_WATCHDOG_MS);
+
   handleLocalApiCall(method, params).then(
-    (result) => deferred.resolve(result),
-    (err) => deferred.reject(err)
+    (result) => {
+      settled = true;
+      clearTimeout(watchdog);
+      deferred.resolve(result);
+    },
+    (err) => {
+      settled = true;
+      clearTimeout(watchdog);
+      deferred.reject(err);
+    }
   );
   return deferred;
 }

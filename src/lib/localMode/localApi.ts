@@ -72,6 +72,7 @@ import deferredPromise, {CancellablePromise} from '@helpers/cancellablePromise';
 import makeError from '@helpers/makeError';
 import tsNow from '@helpers/tsNow';
 import App from '@config/app';
+import LIMIT_DEFAULTS from '@config/limitDefaults';
 import Countries from '../../countries';
 import {logger} from '@lib/logger';
 import {
@@ -777,13 +778,17 @@ const handlers: {[method: string]: LocalHandler} = {
   // * the ApiManager constructor re-calls it on a ~9970s interval — same fake is fine.
   'help.getConfig': () => buildConfig(),
 
-  // * getAppConfig's processResult reads `.config` and `.hash`; an empty
-  // * config object is safe because every limit read falls back to
-  // * LIMIT_DEFAULTS (apiManagerMethods.getLimit).
+  // * getAppConfig's processResult reads `.config` and `.hash`. The config
+  // * carries the repo's own LIMIT_DEFAULTS (tdesktop values): getLimit
+  // * falls back to them, but setPartLimits reads upload_max_fileparts_*
+  // * straight off the config, so an empty object would leave
+  // * maxDownloadParts undefined and break file downloads.
+  // * fix2: was `config: {}` — the empty config also hid the pre-auth
+  // * poisoned request (see apiManager.ts), it did not cause it.
   'help.getAppConfig': () => ({
     _: 'help.appConfig',
     hash: 0,
-    config: {}
+    config: {...LIMIT_DEFAULTS}
   }),
 
   'help.getNearestDc': () => ({
@@ -1242,6 +1247,89 @@ const handlers: {[method: string]: LocalHandler} = {
     };
   },
 
+  // * --- fix2: group-open path (build #6 blocker, 4x 400 on create/open) ---
+  // * appProfileManager.getChatFull calls this for every basic-group open
+  // * (onChangePeer + getAutoDeletePeriod + topbar); without it the group
+  // * never mounts. Members are not stored on the chat record — they are
+  // * derived from the chat-create service message (action.users) plus
+  // * self, so no new store is needed. participants.version tracks
+  // * chat.version, so the manager's cache check hits next time.
+  'messages.getFullChat': async(params) => {
+    const chatId = params?.chat_id;
+    const chat = await resolveChat(chatId);
+    if(!chat || chat._ !== 'chat') {
+      throw badRequestError('CHAT_ID_INVALID', 'Local mode: unknown chat');
+    }
+
+    const peerId = -chatId;
+    const memberIds: number[] = [LOCAL_SELF_USER_ID];
+    const records = await LocalDb.getMessagesByPeer(peerId);
+    const createMessage = records.map((record) => record.message).find((message: any) => message?._ === 'messageService' && message?.action?._ === 'messageActionChatCreate');
+    if(createMessage) {
+      for(const id of (createMessage as any).action.users || []) {
+        if(id !== LOCAL_SELF_USER_ID && !memberIds.includes(id)) {
+          memberIds.push(id);
+        }
+      }
+    }
+
+    const users: User.user[] = [];
+    for(const id of memberIds) {
+      const user = await resolveUser(id);
+      if(user) {
+        users.push(user);
+      }
+    }
+
+    return {
+      _: 'messages.chatFull',
+      full_chat: {
+        _: 'chatFull',
+        pFlags: {},
+        id: chatId,
+        about: '',
+        participants: {
+          _: 'chatParticipants',
+          chat_id: chatId,
+          participants: memberIds.map((id) => ({
+            _: 'chatParticipant',
+            user_id: id,
+            inviter_id: LOCAL_SELF_USER_ID,
+            date: chat.date
+          })),
+          version: chat.version
+        },
+        notify_settings: {
+          _: 'peerNotifySettings'
+        }
+      },
+      chats: [chat],
+      users
+    };
+  },
+
+  // * --- fix2: scheduled-messages shells (chat-open path) ---
+  // * input.finishPeerChange awaits getScheduledMessages on every open;
+  // * it first awaits canSendToPeer -> getAppConfig (see apiManager.ts),
+  // * then calls messages.getScheduledHistory. Local mode has no scheduled
+  // * messages: an empty messages.messages answers both calls and the
+  // * manager returns an empty mid list.
+  'messages.getScheduledHistory': () => ({
+    _: 'messages.messages',
+    messages: [],
+    topics: [],
+    chats: [],
+    users: []
+  }),
+
+  'messages.getScheduledMessages': () => ({
+    _: 'messages.messages',
+    messages: [],
+    topics: [],
+    chats: [],
+    users: []
+  }),
+
   // * --- basic groups (design doc §3; newGroup.tsx's default path is
   // * appChatsManager.createChat -> messages.createChat) ---
   // * The manager reads result.updates, processes it (which saves the
@@ -1344,6 +1432,43 @@ const handlers: {[method: string]: LocalHandler} = {
   // * --- second-line shells (design doc §2.3, last row) ---
   'account.getNotifySettings': () => ({
     _: 'peerNotifySettings'
+  }),
+
+  // * --- fix2: chat-open path shells (build #6 blocker) ---
+  // * ChatInput.finishPeerChange awaits a Promise.all on every chat-open;
+  // * namedPromises does not swallow rejections, so ONE unhandled method
+  // * aborts the whole mount and leaves the list row selected with an
+  // * empty middle column. All three below were 400s on that path:
+  // * - account.getGlobalPrivacySettings: the gift-button entry
+  // *   (btnSendGift is created unconditionally). The manager caches the
+  // *   answer and shouldShowGiftButton only reads
+  // *   pFlags.display_gifts_button, so an empty pFlags hides the gift
+  // *   button — gifts are not implemented locally anyway.
+  // * - account.getContentSettings: preloaded on every user_auth
+  // *   (appPrivacyManager.after); a 400 there is auth-time noise.
+  // * - payments.getStarsStatus: the stars-balance read (apiUpdatesManager
+  // *   + stores/stars); local balance is 0, no subscriptions/history.
+  'account.getGlobalPrivacySettings': () => ({
+    _: 'globalPrivacySettings',
+    pFlags: {}
+  }),
+
+  'account.getContentSettings': () => ({
+    _: 'account.contentSettings',
+    pFlags: {}
+  }),
+
+  'payments.getStarsStatus': () => ({
+    _: 'payments.starsStatus',
+    balance: {
+      _: 'starsAmount',
+      amount: 0,
+      nanos: 0
+    },
+    history: [],
+    subscriptions: [],
+    chats: [],
+    users: []
   }),
 
   'messages.getPeerSettings': async(params) => {

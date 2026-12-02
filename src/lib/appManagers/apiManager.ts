@@ -696,7 +696,17 @@ export class ApiManager extends ApiManagerMethods {
     // * network. setUserAuth() has set rootScope.myId from the seeded slot
     // * (createManagers.ts), and local ids live in a reserved segment, so a
     // * real account can never enter this branch — see lib/localMode/localApi.ts.
-    if(isLocalModeId(this.rootScope.myId)) {
+    // * The gate must also cover the window before setUserAuth() runs:
+    // * AppMessagesManager.after() already calls apiManager.getAppConfig()
+    // * while rootScope.myId is still NULL_PEER_ID, so that first call took
+    // * the network path, hung on the DC lookup, and its never-settling
+    // * promise stayed cached in invokeApiSingleProcess — every later
+    // * getAppConfig() (and canSendToPeer, which awaits it) hung with it and
+    // * no chat could mount (build #6). The account's userId is already known
+    // * to AppStateManager by then (set from the 'state' event before
+    // * createManagers runs), so consult it too. A real account's id never
+    // * falls in the local segment, so this cannot divert real traffic.
+    if(isLocalModeId(this.rootScope.myId) || isLocalModeId(this.appStateManager?.userId)) {
       // * Phase 2: the local layer is a leaf module and cannot reach the
       // * managers itself; hand it the two pipeline entry points it needs
       // * (local updates + single-dialog reload) from here, where `this`

@@ -180,6 +180,12 @@ export type LocalModeHooks = {
    * frontend only learns from updates — the same push the real server
    * sends alongside the answer. */
   processUpdateMessage?: (updates: any) => void,
+  /** fix6: drop a peer from the account's persisted recentlyClosedChats
+   * list (appUsersManager). Deleting a chat locally clears the backend
+   * stores, but the chat-tips carousel rebuilds a row for every peer in
+   * that list from its shell in the peers storage — a deleted group or
+   * channel resurfaced there after reload (twtest11 item 2). */
+  forgetRecentlyClosedChat?: (peerId: number) => void,
   /** phase 3: dispatch a 'connection_status_change' payload on rootScope
    * (see announceLocalConnected) */
   dispatchConnectionStatus?: (status: any) => void
@@ -644,9 +650,9 @@ function inputReplyToHeader(replyTo: any): any {
 
 // * --- TL Dialog assembly from dialog records ---
 
-function buildTlDialog(record: LocalDialogRecord, peer: any): any {
+function buildTlDialog(record: LocalDialogRecord, peer: any, channelPts?: number): any {
   const topMessageId = record.topMessageId || 0;
-  return {
+  const dialog: any = {
     _: 'dialog',
     pFlags: {},
     peer,
@@ -659,6 +665,17 @@ function buildTlDialog(record: LocalDialogRecord, peer: any): any {
     unread_poll_votes_count: 0,
     notify_settings: {_: 'peerNotifySettings'}
   };
+  // * fix6: a channel dialog carries the channel's pts, like the real
+  // * server's — dialogsStorage seeds the channel's updates state from
+  // * it on load (`dialog.pts` -> addChannelState). Without it the
+  // * state was never seeded after a reload, and the first
+  // * updateReadChannelInbox (readHistory on open, which carries
+  // * `pts: undefined`) died in processUpdate with "Add channel state
+  // * without pts" (twtest11 pageerror family, last holdout).
+  if(channelPts !== undefined) {
+    dialog.pts = channelPts;
+  }
+  return dialog;
 }
 
 async function loadDialogEntries(): Promise<{record: LocalDialogRecord, dialog: any, topMessage?: any}[]> {
@@ -667,15 +684,36 @@ async function loadDialogEntries(): Promise<{record: LocalDialogRecord, dialog: 
 
   const entries = await Promise.all(records.map(async(record) => {
     const peer = await outputPeer(record.peerId);
+    let channelPts: number | undefined;
+    if(peer?._ === 'peerChannel') {
+      const chat = await resolveChat(-record.peerId);
+      channelPts = (chat as any)?.pts || 1;
+    }
     let topMessage: any;
     if(record.topMessageId) {
       const stored = await LocalDb.get<LocalMessageRecord>('messages', LocalDb.messageKey(record.peerId, record.topMessageId));
       topMessage = stored?.message;
     }
-    return {record, dialog: buildTlDialog(record, peer), topMessage};
+    return {record, dialog: buildTlDialog(record, peer, channelPts), topMessage};
   }));
 
   return entries;
+}
+
+/** fix6: tell the frontend a peer is gone for good, so it also leaves
+ * the persisted recentlyClosedChats list (see the hook's note). Every
+ * full-delete path calls this; clear-history paths deliberately do
+ * not — the chat still exists there. */
+function forgetDeletedPeer(peerId: number) {
+  if(!localHooks?.forgetRecentlyClosedChat) {
+    return;
+  }
+
+  try {
+    localHooks.forgetRecentlyClosedChat(peerId);
+  } catch(err) {
+    log.warn('forgetRecentlyClosedChat failed', peerId, err);
+  }
 }
 
 /** Push a dataset dialog into the open chat list through the native path
@@ -2943,6 +2981,13 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
       })),
       recent_reactions: reactions.map((reaction) => ({
         _: 'messagePeerReaction',
+        // * fix6: pFlags must be present — the chat renderer reads
+        // * `reaction.pFlags.unread` unguarded (reactions.ts), so a
+        // * stored entry without it killed the whole reactions element
+        // * on reload and the chip never came back (twtest11 item 1).
+        // * The optimistic objects appReactionsManager builds live all
+        // * carry pFlags, which is why it only broke after a refresh.
+        pFlags: {},
         peer_id: peerUserPeer(LOCAL_SELF_USER_ID),
         date: nowDate(),
         reaction
@@ -3814,6 +3859,7 @@ const phase3Handlers3: {[method: string]: LocalHandler} = {
       await retopPeerDialog(peerId);
     } else {
       await deletePeerDialogAndStories(peerId);
+      forgetDeletedPeer(peerId);
     }
 
     // * offset 0 ends doFlushHistory's recursion; pts_count 0 keeps the
@@ -3947,6 +3993,7 @@ const phase3Handlers3: {[method: string]: LocalHandler} = {
       entries[String(chatId)] = current.filter((id) => id !== LOCAL_SELF_USER_ID);
     });
     await LocalDb.delete('dialogs', -chatId);
+    forgetDeletedPeer(-chatId);
 
     // * fix5: the answer must move the FRONTEND dialog too, not just
     // * the backend stores (twtest10 items 7/8: the row survived in
@@ -3983,6 +4030,7 @@ const phase3Handlers3: {[method: string]: LocalHandler} = {
     }
     await deletePeerMessages(-chatId);
     await deletePeerDialogAndStories(-chatId);
+    forgetDeletedPeer(-chatId);
     await LocalDb.delete('chats', chatId);
     await updateRegistry<number[]>('channelMembers', (entries) => {
       delete entries[String(chatId)];
@@ -4042,6 +4090,7 @@ const phase3Handlers3: {[method: string]: LocalHandler} = {
       // * canSaveDialog rejects any chat with pFlags.left.
       await deletePeerMessages(-chat.id);
       await deletePeerDialogAndStories(-chat.id);
+      forgetDeletedPeer(-chat.id);
       await LocalDb.delete('chats', chat.id);
       const {users} = await datasetPeers();
       return {
@@ -4080,6 +4129,7 @@ const phase3Handlers3: {[method: string]: LocalHandler} = {
     }
     await deletePeerMessages(-chat.id);
     await deletePeerDialogAndStories(-chat.id);
+    forgetDeletedPeer(-chat.id);
     await LocalDb.delete('chats', chat.id);
     // * fix5: appChatsManager.deleteChat does not process this
     // * method's answer (the contract is a bare Bool), so the dialog

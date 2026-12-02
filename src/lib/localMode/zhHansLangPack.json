@@ -16809,6 +16809,11 @@
   },
   {
    "_": "langPackString",
+   "key": "LocalMode.PackImportFolder",
+   "value": "从文件夹导入"
+  },
+  {
+   "_": "langPackString",
    "key": "LocalMode.PackImported",
    "value": "包已导入"
   },

@@ -29,6 +29,7 @@ import getParticipantsCount from '@appManagers/utils/chats/getParticipantsCount'
 import callbackifyAll from '@helpers/callbackifyAll';
 import indexOfAndSplice from '@helpers/array/indexOfAndSplice';
 import {CHANNEL_CUTOFF_RETRY_LIMIT, FOLDER_ID_ALL, PEER_FULL_TTL} from '@appManagers/constants';
+import {isLocalModeId} from '@lib/localMode/localApi';
 import {isParticipantAdmin} from '@lib/appManagers/utils/chats/isParticipantAdmin';
 import type {State} from '@config/state';
 import safeReplaceObject from '@helpers/object/safeReplaceObject';
@@ -1385,6 +1386,29 @@ export class AppProfileManager extends AppManager {
 
   public getOnlines(id: ChatId): MaybePromise<number> {
     const minOnline = 1;
+    // * local mode (fix7, D4): the group profile editor's online-count
+    // * override wins over the computed count — a fabricated roster
+    // * cannot produce the number the user set. The bridge answers
+    // * synchronously-ish through the local handler; 0 means "no
+    // * override" and the upstream computation runs unchanged. The
+    // * result is callbackified like the paths below so callers keep
+    // * one shape.
+    if(isLocalModeId(this.rootScope.myId) && !this.appChatsManager.isBroadcast(id)) {
+      const overrideResult = this.apiManager.invokeApi('localMode.getChatOnlineOverride' as any, {
+        chat_id: id
+      } as any) as Promise<{count: number}>;
+      return overrideResult.then((override) => {
+        if(override?.count > 0) {
+          return override.count;
+        }
+        return this.getOnlinesComputed(id, minOnline);
+      }, () => this.getOnlinesComputed(id, minOnline));
+    }
+
+    return this.getOnlinesComputed(id, minOnline);
+  }
+
+  private getOnlinesComputed(id: ChatId, minOnline: number): MaybePromise<number> {
     if(this.appChatsManager.isBroadcast(id)) {
       return minOnline;
     }

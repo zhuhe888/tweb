@@ -16886,6 +16886,71 @@
    "_": "langPackString",
    "key": "LocalMode.AttachVoice",
    "value": "语音"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.MessageTime",
+   "value": "消息时间"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.TimeOverrideActive",
+   "value": "发送时间已设为 %s（点此修改）"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.TimeNow",
+   "value": "现在"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.TimeYesterday",
+   "value": "昨天"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.TimeClear",
+   "value": "清除"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.TimeApply",
+   "value": "设定时间"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.Username",
+   "value": "用户名"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.PresenceJustNow",
+   "value": "刚刚"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.PresenceMinutesAgo",
+   "value": "分钟前"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.PresenceHoursAgo",
+   "value": "小时前"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.PresenceLongAgo",
+   "value": "很久以前"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.OnlineCount",
+   "value": "在线人数"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.SetOnlineCount",
+   "value": "设置在线人数"
   }
  ]
 }

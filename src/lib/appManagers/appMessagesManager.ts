@@ -10279,6 +10279,40 @@ export class AppMessagesManager extends AppManager {
     } as any);
   }
 
+  // * fix7 (D1): the composer clock button's per-peer time override —
+  // * read by the chat input on mount (reminder strip) and written by
+  // * the time picker popup; the send handlers consult the same
+  // * registry in the data layer
+  public localModeGetMessageTimeOverride(peerId: PeerId) {
+    return this.apiManager.invokeApi('localMode.getMessageTimeOverride' as any, {
+      peer_id: peerId
+    } as any) as Promise<{date: number}>;
+  }
+
+  public localModeSetMessageTimeOverride(peerId: PeerId, date: number) {
+    return this.apiManager.invokeApi('localMode.setMessageTimeOverride' as any, {
+      peer_id: peerId,
+      date
+    } as any);
+  }
+
+  // * fix7 (D4): the group online-count override — written by the
+  // * group profile editor and the topbar menu popup; read by
+  // * appProfileManager.getOnlines (and by those same editors to
+  // * prefill the field)
+  public localModeGetChatOnlineOverride(chatId: ChatId) {
+    return this.apiManager.invokeApi('localMode.getChatOnlineOverride' as any, {
+      chat_id: chatId
+    } as any) as Promise<{count: number}>;
+  }
+
+  public localModeSetChatOnlineOverride(chatId: ChatId, count: number) {
+    return this.apiManager.invokeApi('localMode.setChatOnlineOverride' as any, {
+      chat_id: chatId,
+      count
+    } as any);
+  }
+
   public localModeGetGroupMembers(peerId: PeerId) {
     return this.apiManager.invokeApi('localMode.getGroupMembers' as any, {
       peer_id: peerId

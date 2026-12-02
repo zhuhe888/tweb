@@ -35,6 +35,7 @@ import noop from '@helpers/noop';
 import createSerializedQueue from '@helpers/createSerializedQueue';
 import makeError from '@helpers/makeError';
 import type {State} from '@config/state';
+import {isLocalModeId, isLocalPeerDeleted} from '@lib/localMode/localApi';
 
 export type User = MTUser.user;
 const TOP_PEER_TYPES = ['correspondents', 'bots_inline', 'bots_app', 'bots_guestchat'] as const;
@@ -327,6 +328,20 @@ export class AppUsersManager extends AppManager {
    * "Recently closed" chip of the tip cards shown while no chat is open.
    */
   public pushRecentlyClosedChat(peerId: PeerId) {
+    // * local mode (fix7, C2): a fully deleted peer must never come
+    // * back into this list. The delete path removes the peer through
+    // * removeRecentlyClosedChat, but that removal is a read-modify-
+    // * write on the app state and this push — fired by the chat-close
+    // * flow with a state read that started before the delete — used
+    // * to land after it and resurrect the tip tile (twtest12). The
+    // * local dataset keeps a deletion tombstone; a tombstoned peer is
+    // * refused here, so the delete wins regardless of write order.
+    if(isLocalModeId(this.rootScope.myId)) {
+      return isLocalPeerDeleted(peerId as number).then((deleted) => {
+        if(deleted) return;
+        return this.pushRecentPeer(peerId, RECENTLY_CLOSED_LIST);
+      });
+    }
     return this.pushRecentPeer(peerId, RECENTLY_CLOSED_LIST);
   }
 
@@ -1303,6 +1318,9 @@ export class AppUsersManager extends AppManager {
     firstName: string,
     lastName?: string,
     phone?: string,
+    /** fix7 (D2): the contact's username — provided on every
+     * assistant save, an empty string clears a stored one */
+    username?: string,
     premium?: boolean,
     photo?: {bytes: ArrayBuffer, mime: string},
     /** phase 3: when set, the call upserts this exact contact record
@@ -1313,6 +1331,7 @@ export class AppUsersManager extends AppManager {
       first_name: options.firstName,
       last_name: options.lastName,
       phone: options.phone,
+      username: options.username,
       premium: options.premium,
       photo: options.photo,
       user_id: options.userId
@@ -1360,10 +1379,12 @@ export class AppUsersManager extends AppManager {
   /** Phase 3: set a dataset user's presence (online / offline /
    * recently) from the assistant. The stored user object is refreshed
    * through saveApiUser, so subtitles and profile pages re-render. */
-  public localModeSetUserStatus(userId: UserId, statusKind: 'online' | 'offline' | 'recently') {
+  public localModeSetUserStatus(userId: UserId, statusKind: 'online' | 'offline' | 'recently' | 'justNow' | 'minutesAgo' | 'hoursAgo' | 'longAgo', amount?: number) {
     return this.apiManager.invokeApi('localMode.setUserStatus' as any, {
       user_id: userId,
-      status_kind: statusKind
+      status_kind: statusKind,
+      // * fix7 (D3): the N for the minutesAgo/hoursAgo tiers
+      amount
     } as any).then((user: MTUser) => {
       this.saveApiUser(user);
       return user;

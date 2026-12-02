@@ -1,4 +1,5 @@
 import getChatReactionsSummary from '@appManagers/utils/reactions/getChatReactionsSummary';
+import {isLocalMode} from '@lib/localMode/seed';
 import {
   Component,
   createEffect,
@@ -144,6 +145,26 @@ function EditChatForm(props: {
   const [chatFull, setChatFull] = createSignal<EditChatFull>(props.data.chatFull);
   const [title, setTitle] = createSignal(props.data.chat.title);
   const [about, setAbout] = createSignal(props.data.chatFull.about || '');
+  // * local mode (fix7, D4): the displayed online count, edited next
+  // * to the group name — loaded from the override registry on open
+  // * (null until loaded / on a real account, where the field never
+  // * renders), saved through the same corner check button
+  const [onlineCount, setOnlineCount] = createSignal('');
+  const [onlineCountLoaded, setOnlineCountLoaded] = createSignal<number | null>(null);
+  if(isLocalMode()) {
+    tab.managers.appMessagesManager.localModeGetChatOnlineOverride(props.data.chatId)
+    .then((state) => {
+      if(!alive) return;
+      setOnlineCountLoaded(state?.count || 0);
+      setOnlineCount(state?.count ? String(state.count) : '');
+    })
+    .catch(() => {});
+  }
+  const onlineCountDirty = createMemo(() => {
+    const loaded = onlineCountLoaded();
+    if(loaded === null) return false;
+    return (Math.max(0, Math.floor(Number(onlineCount()) || 0))) !== loaded;
+  });
   const [saving, setSaving] = createSignal(false);
   const [hasAvatarPreview, setHasAvatarPreview] = createSignal(false);
   const [topicsBusy, setTopicsBusy] = createSignal(false);
@@ -185,7 +206,8 @@ function EditChatForm(props: {
   const isDirty = createMemo(() => {
     return title() !== props.data.chat.title ||
       about() !== (props.data.chatFull.about || '') ||
-      hasAvatarPreview();
+      hasAvatarPreview() ||
+      onlineCountDirty();
   });
   const canSave = createMemo(() => {
     return isDirty() && !!title().trim() && !saving();
@@ -412,6 +434,14 @@ function EditChatForm(props: {
       promises.push(uploadAvatar.file().then((file) => {
         return tab.managers.appChatsManager.editPhoto(chatId(), file);
       }));
+    }
+    // * local mode (fix7, D4): persist the online-count override
+    // * alongside the native fields
+    if(onlineCountDirty()) {
+      promises.push(tab.managers.appMessagesManager.localModeSetChatOnlineOverride(
+        chatId(),
+        Math.max(0, Math.floor(Number(onlineCount()) || 0))
+      ));
     }
 
     setSaving(true);
@@ -650,6 +680,19 @@ function EditChatForm(props: {
             onRawInput={setAbout}
             disabled={!canChangeInfo()}
           />
+          {/* local mode (fix7, D4): the displayed online count sits
+              with the name/description it describes; broadcast
+              channels have no online line, so groups only */}
+          <Show when={isLocalMode() && !isBroadcast()}>
+            <InputFieldTsx
+              label="LocalMode.OnlineCount"
+              name="chat-online-count"
+              inputMode="numeric"
+              value={onlineCount()}
+              onRawInput={setOnlineCount}
+              disabled={!canChangeInfo()}
+            />
+          </Show>
         </div>
       </Section>
 

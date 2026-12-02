@@ -227,6 +227,28 @@ function ensureCounters(): Promise<LocalCountersRecord> {
     };
     if(!stored) {
       await LocalDb.put('meta', countersCache);
+    } else {
+      // * fix7 (A1): heal a counters record that lags the stored
+      // * messages. persistCounters used to be fire-and-forget, so an
+      // * app close (or a swallowed put failure) between taking an id
+      // * and the counters write landing left the stored counters
+      // * BELOW ids already persisted in the messages store; the next
+      // * launch then re-issued those ids and new sends overwrote /
+      // * collided with existing messages — the "second or third send
+      // * after a restart dies like the network is gone" defect. The
+      // * stored messages are the ground truth: never let msgSeq sit
+      // * below their max id, and keep pts ahead of it too (pts was
+      // * issued alongside those ids; a forward jump is the standard
+      // * difference-recovery shape and is harmless).
+      const records = await LocalDb.getAll<LocalMessageRecord>('messages');
+      const maxId = records.reduce((acc, record) => Math.max(acc, record.id), 0);
+      if(maxId > (countersCache.msgSeq || 0)) {
+        countersCache.msgSeq = maxId;
+        if(countersCache.pts <= maxId) {
+          countersCache.pts = maxId + 1;
+        }
+        await LocalDb.put('meta', {...countersCache});
+      }
     }
     return countersCache;
   })().catch((err) => {
@@ -235,17 +257,25 @@ function ensureCounters(): Promise<LocalCountersRecord> {
   });
 }
 
-function persistCounters() {
-  if(countersCache) {
-    LocalDb.put('meta', {...countersCache}).catch(() => {});
+/** fix7 (A1): the counters write is awaited by every id-taking path
+ * BEFORE the id is used (persist-before-use). A crash can now only
+ * waste an id (a harmless gap), never re-issue one: a stored message
+ * can no longer carry an id above the stored counters. Failures are
+ * still swallowed — a failed counters write must not fail the send
+ * itself; the ensureCounters heal above repairs the lag on the next
+ * launch instead. */
+function persistCounters(): Promise<void> {
+  if(!countersCache) {
+    return Promise.resolve();
   }
+  return LocalDb.put('meta', {...countersCache}).catch(() => {});
 }
 
 async function nextUserId(): Promise<number> {
   const counters = await ensureCounters();
   const seq = counters.userSeq;
   counters.userSeq = seq + 1;
-  persistCounters();
+  await persistCounters();
   return LOCAL_ID_BASE + seq;
 }
 
@@ -253,7 +283,7 @@ async function nextChatId(): Promise<number> {
   const counters = await ensureCounters();
   const seq = counters.chatSeq;
   counters.chatSeq = seq + 1;
-  persistCounters();
+  await persistCounters();
   return LOCAL_CHAT_ID_BASE + seq;
 }
 
@@ -261,7 +291,7 @@ async function nextFileId(): Promise<number> {
   const counters = await ensureCounters();
   const seq = counters.fileSeq;
   counters.fileSeq = seq + 1;
-  persistCounters();
+  await persistCounters();
   return LOCAL_FILE_ID_BASE + seq;
 }
 
@@ -269,7 +299,7 @@ async function nextFileId(): Promise<number> {
 async function nextPts(): Promise<number> {
   const counters = await ensureCounters();
   counters.pts += 1;
-  persistCounters();
+  await persistCounters();
   return counters.pts;
 }
 
@@ -523,12 +553,12 @@ async function nextMessageId(): Promise<number> {
       const records = await LocalDb.getAll<LocalMessageRecord>('messages');
       const max = records.reduce((acc, record) => Math.max(acc, record.id), 0);
       counters.msgSeq = max;
-      persistCounters();
+      await persistCounters();
     })();
     await msgSeqSeedPromise;
   }
   counters.msgSeq += 1;
-  persistCounters();
+  await persistCounters();
   return counters.msgSeq;
 }
 
@@ -547,6 +577,12 @@ async function ensureDialogRecord(peerId: number, date: number): Promise<LocalDi
     readOutboxMaxId: 0
   };
   await LocalDb.put('dialogs', record);
+  // * fix7 (C2): a live dialog means the peer exists again — lift its
+  // * deletion tombstone so a later close can legitimately re-enter
+  // * the recently-closed list
+  updateRegistry<boolean>('deletedPeers', (entries) => {
+    delete entries[String(peerId)];
+  }).catch(() => {});
   return record;
 }
 
@@ -705,6 +741,22 @@ async function loadDialogEntries(): Promise<{record: LocalDialogRecord, dialog: 
  * full-delete path calls this; clear-history paths deliberately do
  * not — the chat still exists there. */
 function forgetDeletedPeer(peerId: number) {
+  // * fix7 (C2): record the deletion in the tombstone registry FIRST.
+  // * The fix6 hook alone lost a race (twtest12): removing the peer
+  // * from recentlyClosedChats is a read-modify-write on the app
+  // * state, and the chat-close flow's pushRecentlyClosedChat — whose
+  // * own read started before the delete — landed its stale write
+  // * AFTER the removal and resurrected the tip tile. The tombstone
+  // * is the deletion's durable claim: appUsersManager's
+  // * pushRecentlyClosedChat consults isLocalPeerDeleted and refuses
+  // * to re-add a tombstoned peer, so the delete wins regardless of
+  // * write order. ensureDialogRecord clears the tombstone when a
+  // * dialog for the peer exists again (contact re-created, chat
+  // * re-opened after an undo-style restore).
+  updateRegistry<boolean>('deletedPeers', (entries) => {
+    entries[String(peerId)] = true;
+  }).catch(() => {});
+
   if(!localHooks?.forgetRecentlyClosedChat) {
     return;
   }
@@ -714,6 +766,14 @@ function forgetDeletedPeer(peerId: number) {
   } catch(err) {
     log.warn('forgetRecentlyClosedChat failed', peerId, err);
   }
+}
+
+/** fix7 (C2): read by appUsersManager.pushRecentlyClosedChat (local
+ * accounts only) — true when the peer was fully deleted locally and
+ * not re-created since. */
+export async function isLocalPeerDeleted(peerId: number): Promise<boolean> {
+  const entries = await readRegistry<boolean>('deletedPeers');
+  return !!entries[String(peerId)];
 }
 
 /** Push a dataset dialog into the open chat list through the native path
@@ -755,6 +815,7 @@ async function createLocalContact(options: {
   firstName: string,
   lastName?: string,
   phone?: string,
+  username?: string,
   premium?: boolean,
   photoFileId?: number,
   /** phase 3: edit-in-place target (assistant prefill) — upserts this
@@ -762,6 +823,12 @@ async function createLocalContact(options: {
   userId?: number
 }): Promise<{user: User.user, created: boolean}> {
   await ensureSelfInDb();
+  // * fix7 (D2): usernames are stored bare — a leading @ typed into
+  // * the form is punctuation, not part of the name. An explicitly
+  // * provided-but-empty value CLEARS the stored username (the edit
+  // * form always submits the field); an absent one leaves it alone.
+  const usernameProvided = options.username !== undefined;
+  const username = usernameProvided ? options.username.replace(/^@+/, '').trim() || undefined : undefined;
 
   if(options.userId !== undefined) {
     const existing = await resolveUser(options.userId);
@@ -769,6 +836,9 @@ async function createLocalContact(options: {
       if(options.firstName) {
         existing.first_name = options.firstName;
         existing.last_name = options.lastName || undefined;
+      }
+      if(usernameProvided) {
+        (existing as any).username = username;
       }
       if(options.phone) {
         (existing as any).phone = options.phone;
@@ -806,6 +876,9 @@ async function createLocalContact(options: {
         existing.first_name = options.firstName;
         existing.last_name = options.lastName || undefined;
       }
+      if(usernameProvided) {
+        (existing as any).username = username;
+      }
       if(options.premium) {
         existing.pFlags = {...existing.pFlags, premium: true};
       } else if(existing.pFlags?.premium) {
@@ -839,6 +912,7 @@ async function createLocalContact(options: {
     firstName: options.firstName,
     lastName: options.lastName,
     phone: options.phone,
+    username,
     premium: options.premium,
     photoFileId: options.photoFileId
   });
@@ -1473,7 +1547,8 @@ const handlers: {[method: string]: LocalHandler} = {
       peer: await outputPeer(peerId),
       fromId: LOCAL_SELF_USER_ID,
       out: true,
-      date: nowDate(),
+      // * fix7 (D1): the composer's per-peer time override, when set
+      date: await sendDateFor(peerId),
       text: params?.message || '',
       entities: params?.entities,
       replyTo: inputReplyToHeader(params?.reply_to),
@@ -1556,6 +1631,14 @@ const handlers: {[method: string]: LocalHandler} = {
         pFlags: {},
         id: chatId,
         about: abouts[String(chatId)] || '',
+        // * fix7 (C1): without available_reactions the reactions
+        // * manager reads chatReactionsNone and the message context
+        // * menu renders an EMPTY reaction row for every chat/channel
+        // * peer (user peers short-circuit to chatReactionsAll, which
+        // * is why private chats worked). chatReactionsAll without
+        // * allow_custom is narrowed by the manager to the active
+        // * reaction set — the same set private chats offer.
+        available_reactions: {_: 'chatReactionsAll', pFlags: {}},
         ...(groupWallPaper ? {wallpaper: groupWallPaper} : {}),
         participants: {
           _: 'chatParticipants',
@@ -1884,6 +1967,9 @@ const handlers: {[method: string]: LocalHandler} = {
       firstName: params?.first_name || '',
       lastName: params?.last_name || undefined,
       phone: params?.phone || undefined,
+      // * fix7 (D2): the username field — passed through whenever the
+      // * caller provides the key (an empty string clears it on edit)
+      username: params?.username !== undefined ? String(params.username) : undefined,
       premium: !!params?.premium,
       photoFileId,
       userId: params?.user_id !== undefined ? +params.user_id : undefined
@@ -1934,6 +2020,10 @@ const handlers: {[method: string]: LocalHandler} = {
     const media = params?.media ? await mediaFromDescriptor(params.media) : undefined;
     return injectPeerMessage(peerId, params?.message || '', {
       fromId: params?.from_id !== undefined ? +params.from_id : undefined,
+      // * fix7 (D1): an explicit date wins; otherwise the peer's
+      // * composer time override applies, so switched sends and
+      // * assistant injections into the chat carry the set time too
+      date: params?.date !== undefined ? +params.date : await getMessageTimeOverride(peerId),
       entities: params?.entities,
       media
     });
@@ -2470,6 +2560,62 @@ async function setSenderSwitch(peerId: number, fromId: number): Promise<void> {
   });
 }
 
+// * --- message time override (fix7, D1) ---
+// * Per-peer record of the timestamp the composer's clock button set.
+// * While an entry exists, every message SENT into that peer — own
+// * sends (sendMessage / sendMedia / sendMultiMedia) and switched or
+// * injected ones (localMode.injectPeerMessage without an explicit
+// * date) — is stored with that date instead of the current time, so
+// * the bubble, the dialog preview and the history all show the chosen
+// * moment. Per-peer (not global), mirroring the senderSwitch registry
+// * directly above: the clock button lives in one chat's composer and
+// * its reminder strip belongs to that chat alone. The entry survives
+// * restarts (it is a registry record) until the user clears it from
+// * the strip.
+async function getMessageTimeOverride(peerId: number): Promise<number | undefined> {
+  const entries = await readRegistry<{date: number}>('messageTimeOverride');
+  const entry = entries[String(peerId)];
+  return entry && entry.date ? entry.date : undefined;
+}
+
+async function setMessageTimeOverride(peerId: number, date: number): Promise<void> {
+  await updateRegistry<{date: number}>('messageTimeOverride', (entries) => {
+    if(date) {
+      entries[String(peerId)] = {date};
+    } else {
+      delete entries[String(peerId)];
+    }
+  });
+}
+
+/** The date a message sent into this peer right now must carry. */
+async function sendDateFor(peerId: number): Promise<number> {
+  return (await getMessageTimeOverride(peerId)) ?? nowDate();
+}
+
+// * --- fix7 (D4): the group online-count override registry --------
+// * The group profile editor's "online count" field. Upstream computes
+// * a group's online count by counting userStatusOnline members (or
+// * an RPC for big megagroups) — a fabricated roster cannot produce
+// * the number the user wants to show, so the profile manager's
+// * getOnlines short-circuits to this registry for local chats.
+// * Stored per chat id (positive), 0/absent = no override.
+async function getChatOnlineOverride(chatId: number): Promise<number | undefined> {
+  const entries = await readRegistry<number>('chatOnlineOverride');
+  const value = entries[String(chatId)];
+  return value !== undefined && value > 0 ? value : undefined;
+}
+
+async function setChatOnlineOverride(chatId: number, count: number): Promise<void> {
+  await updateRegistry<number>('chatOnlineOverride', (entries) => {
+    if(count > 0) {
+      entries[String(chatId)] = count;
+    } else {
+      delete entries[String(chatId)];
+    }
+  });
+}
+
 // * --- InputMedia -> MessageMedia (upload assembly lands here) ---
 async function mediaFromInputMedia(inputMedia: any): Promise<any> {
   switch(inputMedia?._) {
@@ -2605,10 +2751,26 @@ async function mediaFromDescriptor(desc: any): Promise<any> {
  * processUpdateMessage exactly like a real server answer, which is what
  * reconciles the pending bubble with the stored message. Channel peers
  * get updateNewChannelMessage, everything else updateNewMessage. */
-async function buildUpdatesForSent(peerId: number, messages: any[]): Promise<any> {
+async function buildUpdatesForSent(peerId: number, messages: any[], randomIds?: (any | undefined)[]): Promise<any> {
   const chat = peerId < 0 ? await resolveChat(-peerId) : undefined;
   const isChannel = chat?._ === 'channel';
   const updates: any[] = [];
+  // * fix7 (D7): an updateMessageID per message, FIRST in the list
+  // * (apiUpdatesManager: "should be first because of
+  // * updateMessageID"). It is the only link between the composer's
+  // * pending bubble (keyed by random_id) and the stored message;
+  // * without it the pending bubble never reconciles and stays on
+  // * screen as a stuck "sending" ghost next to the real bubble —
+  // * the one-photo-two-bubbles defect. Text sends don't need it:
+  // * their updateShortSentMessage answer makes the manager
+  // * synthesize the mapping itself.
+  if(randomIds) {
+    for(let i = 0; i < messages.length; i++) {
+      if(randomIds[i] !== undefined) {
+        updates.push({_: 'updateMessageID', id: messages[i].id, random_id: randomIds[i]});
+      }
+    }
+  }
   for(let i = 0; i < messages.length; i++) {
     const message = messages[i];
     if(isChannel) {
@@ -2652,6 +2814,11 @@ function messageMatchesFilter(message: any, filter: any): boolean {
         docAttrs.some((attr) => attr._ === 'documentAttributeAudio' && !attr.pFlags?.voice);
     case 'inputMessagesFilterPhoneCalls':
       return message._ === 'messageService' && message.action?._ === 'messageActionPhoneCall';
+    case 'inputMessagesFilterPinned':
+      // * fix7 (D5): the pinned bar's data source — this case was
+      // * missing entirely, so a pinned search fell into the default
+      // * pass-through and returned every message in the chat
+      return !!message?.pFlags?.pinned;
     default:
       // * unmodelled filters (round video, GIFs, URLs, ...) degrade to a
       // * plain pass so the tab still shows its text matches
@@ -2825,27 +2992,83 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
       throw badRequestError('PEER_ID_INVALID', 'Local mode: sendMedia without a peer');
     }
 
-    const media = await mediaFromInputMedia(params?.media);
     // * sender switch: media sent while switched is authored by the
-    // * selected member, same as text (the Updates answer reconciles the
-    // * pending bubble onto the member's message)
+    // * selected member, same as text
     const switched = await getSenderSwitch(peerId);
+    const randomId = params?.random_id !== undefined ? String(params.random_id) : undefined;
+    // * channels keep the Updates-container answer with the channel's
+    // * own pts sequence (fix5) — the short answer below is only the
+    // * user/basic-group shape the manager reconciles pending bubbles
+    // * from
+    const chatRecord = peerId < 0 ? await resolveChat(-peerId) : undefined;
+    const isChannelPeer = chatRecord?._ === 'channel';
+
+    // * fix7 (D7): a retried send carries the same random_id — answer
+    // * with the already stored message instead of writing a second
+    // * one (the dedup messages.sendMessage always had; sendMedia
+    // * lacked it, so a retry duplicated the photo outright)
+    if(randomId !== undefined && !switched) {
+      const records = await LocalDb.getMessagesByPeer(peerId);
+      const existing = records.find((record) => record.randomId === randomId);
+      if(existing) {
+        if(isChannelPeer) {
+          return buildUpdatesForSent(peerId, [existing.message]);
+        }
+        return {
+          _: 'updateShortSentMessage',
+          pFlags: {out: true},
+          id: existing.id,
+          date: existing.message.date,
+          media: existing.message.media,
+          pts: await currentPts(),
+          pts_count: 1,
+          entities: existing.message.entities
+        };
+      }
+    }
+
+    const media = await mediaFromInputMedia(params?.media);
     const message = buildMediaMessage({
       id: await nextMessageId(),
       peer: await outputPeer(peerId),
       fromId: switched ? switched.fromId : LOCAL_SELF_USER_ID,
       out: !switched,
-      date: nowDate(),
+      // * fix7 (D1): the composer's per-peer time override, when set
+      date: await sendDateFor(peerId),
       text: params?.message || '',
       entities: params?.entities,
       replyTo: inputReplyToHeader(params?.reply_to),
       silent: !!params?.silent,
       media
     });
-    await saveLocalMessage(peerId, message, {
-      randomId: params?.random_id !== undefined ? String(params.random_id) : undefined
-    });
-    return buildUpdatesForSent(peerId, [message]);
+    await saveLocalMessage(peerId, message, {randomId});
+
+    if(switched || isChannelPeer) {
+      // * the pending bubble is mine, the stored message is the
+      // * member's: the container + updateMessageID pairing is what
+      // * lets the manager retire the pending bubble onto it.
+      // * Channels take the same container (their own pts sequence)
+      // * in the exact fix5 shape — no updateMessageID prefix.
+      return buildUpdatesForSent(peerId, [message], isChannelPeer ? undefined : [params?.random_id]);
+    }
+
+    // * fix7 (D7): answer like messages.sendMessage — an
+    // * updateShortSentMessage carrying the built media. The manager
+    // * reconciles its pending bubble in place from this shape
+    // * (updateMessageID + updateNewMessage through processLocalUpdate).
+    // * The old Updates-container answer skipped that branch entirely:
+    // * the real message rendered as a SECOND bubble and the pending
+    // * one stayed "sending" forever (one photo, two bubbles).
+    return {
+      _: 'updateShortSentMessage',
+      pFlags: {out: true},
+      id: message.id,
+      date: message.date,
+      media: message.media,
+      pts: await nextPts(),
+      pts_count: 1,
+      entities: params?.entities
+    };
   },
 
   'messages.sendMultiMedia': async(params) => {
@@ -2858,6 +3081,9 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
     const switched = await getSenderSwitch(peerId);
     const peer = await outputPeer(peerId);
     const messages: any[] = [];
+    const randomIds: (any | undefined)[] = [];
+    // * fix7 (D1): one override date for the whole album
+    const albumDate = await sendDateFor(peerId);
     let groupedId: string | undefined;
     for(const item of params?.media || []) {
       const media = await mediaFromInputMedia(item.media);
@@ -2870,7 +3096,7 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
         peer,
         fromId: switched ? switched.fromId : LOCAL_SELF_USER_ID,
         out: !switched,
-        date: nowDate(),
+        date: albumDate,
         text: item.message || '',
         entities: item.entities,
         media,
@@ -2880,8 +3106,14 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
         randomId: item.random_id !== undefined ? String(item.random_id) : undefined
       });
       messages.push(message);
+      randomIds.push(item.random_id);
     }
-    return buildUpdatesForSent(peerId, messages);
+    // * fix7 (D7): the album path only ever processes the container —
+    // * the per-item updateMessageID updates inside it are what pair
+    // * each pending album bubble with its stored message. Channels
+    // * keep the pre-fix7 container shape (no prefix), as in sendMedia.
+    const albumChat = peerId < 0 ? await resolveChat(-peerId) : undefined;
+    return buildUpdatesForSent(peerId, messages, albumChat?._ === 'channel' ? undefined : randomIds);
   },
 
   // * --- search (item 4): same messagesSlice shape as getHistory, so
@@ -3323,6 +3555,9 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
       id: chatId,
       about: abouts[String(chatId)] || '',
       participants_count: memberIds.length,
+      // * fix7 (C1): see messages.getFullChat — the reaction row of
+      // * the message menu stays empty without this field
+      available_reactions: {_: 'chatReactionsAll', pFlags: {}},
       notify_settings: {_: 'peerNotifySettings'}
     };
     const wallPaper = await chatWallPaperFor(-chatId);
@@ -3574,7 +3809,12 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
     if(!user) {
       throw badRequestError('USER_ID_INVALID', 'Local mode: setUserStatus for an unknown user');
     }
-    user.status = buildUserStatus((params?.status_kind || 'online') as LocalUserStatusKind);
+    // * fix7 (D3): amount carries the N for the minutesAgo/hoursAgo
+    // * tiers; the older three kinds ignore it
+    user.status = buildUserStatus(
+      (params?.status_kind || 'online') as LocalUserStatusKind,
+      params?.amount !== undefined ? +params.amount : undefined
+    );
     await LocalDb.put('users', user);
     return user;
   },
@@ -3658,6 +3898,47 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
       throw badRequestError('PEER_ID_INVALID', 'Local mode: setSenderSwitch without a peer');
     }
     await setSenderSwitch(peerId, params?.from_id !== undefined ? +params.from_id : 0);
+    return true;
+  },
+
+  // * fix7 (D1): the composer clock button's registry — read on
+  // * composer mount (to light the reminder strip) and written by the
+  // * time picker popup. date 0 (or absent) means "no override".
+  'localMode.getMessageTimeOverride': async(params) => {
+    const peerId = params?.peer_id !== undefined ? +params.peer_id : undefined;
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: getMessageTimeOverride without a peer');
+    }
+    return {date: (await getMessageTimeOverride(peerId)) || 0};
+  },
+
+  'localMode.setMessageTimeOverride': async(params) => {
+    const peerId = params?.peer_id !== undefined ? +params.peer_id : undefined;
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: setMessageTimeOverride without a peer');
+    }
+    await setMessageTimeOverride(peerId, params?.date !== undefined ? +params.date : 0);
+    return true;
+  },
+
+  // * fix7 (D4): the group online-count override — read by the
+  // * profile manager's getOnlines (via the apiManager bridge, chat
+  // * ids are positive there) and written by the group profile
+  // * editor / the topbar menu popup
+  'localMode.getChatOnlineOverride': async(params) => {
+    const chatId = params?.chat_id !== undefined ? Math.abs(+params.chat_id) : undefined;
+    if(chatId === undefined) {
+      throw badRequestError('CHAT_ID_INVALID', 'Local mode: getChatOnlineOverride without a chat');
+    }
+    return {count: (await getChatOnlineOverride(chatId)) || 0};
+  },
+
+  'localMode.setChatOnlineOverride': async(params) => {
+    const chatId = params?.chat_id !== undefined ? Math.abs(+params.chat_id) : undefined;
+    if(chatId === undefined) {
+      throw badRequestError('CHAT_ID_INVALID', 'Local mode: setChatOnlineOverride without a chat');
+    }
+    await setChatOnlineOverride(chatId, params?.count !== undefined ? +params.count : 0);
     return true;
   },
 
@@ -3934,6 +4215,97 @@ const phase3Handlers3: {[method: string]: LocalHandler} = {
       _: 'messages.affectedMessages',
       pts: await currentPts(),
       pts_count: 0
+    };
+  },
+
+  // * --- pinning (fix7, D5) ---
+  // * The message context menu has offered 置顶 since the native UI
+  // * existed, but no local handler ever answered
+  // * messages.updatePinnedMessage — the click died as a silent 400
+  // * and no pin ever landed. The read side was already in place:
+  // * getHistory's inputMessagesFilterPinned matches on
+  // * message.pFlags.pinned, which is what the pinned bar reads
+  // * (appMessagesManager.getPinnedMessage) and what its click-jump
+  // * navigates to. So the whole feature is: persist the flag here
+  // * and answer with the update the manager's onUpdatePinnedMessages
+  // * consumes (it flips the flag on the rendered bubble and resets
+  // * the pinned-bar cache).
+  'messages.updatePinnedMessage': async(params) => {
+    const peerId = inputPeerToPeerId(params?.peer);
+    const id = params?.id !== undefined ? +params.id : undefined;
+    if(peerId === undefined || id === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: updatePinnedMessage without a peer or id');
+    }
+    const records = await LocalDb.getMessagesByPeer(peerId);
+    const record = records.find((candidate) => candidate.message.id === id);
+    if(!record) {
+      throw badRequestError('MESSAGE_ID_INVALID', 'Local mode: updatePinnedMessage for an unknown message');
+    }
+
+    const pinned = !params?.unpin;
+    record.message.pFlags = record.message.pFlags || {};
+    if(pinned) {
+      record.message.pFlags.pinned = true;
+    } else {
+      delete record.message.pFlags.pinned;
+    }
+    await LocalDb.put('messages', record);
+
+    const chat = peerId < 0 ? await resolveChat(-peerId) : undefined;
+    let update: any;
+    if(chat?._ === 'channel') {
+      // * a pin event advances the channel sequence like any other
+      // * channel event (an update at the already-known pts would be
+      // * dropped as a duplicate before the flag ever flipped)
+      (chat as any).pts = ((chat as any).pts || 1) + 1;
+      await LocalDb.put('chats', chat);
+      update = {
+        _: 'updatePinnedChannelMessages',
+        pFlags: pinned ? {pinned: true} : {},
+        channel_id: -peerId,
+        messages: [id],
+        pts: (chat as any).pts,
+        pts_count: 1
+      };
+    } else {
+      update = {
+        _: 'updatePinnedMessages',
+        pFlags: pinned ? {pinned: true} : {},
+        peer: await outputPeer(peerId),
+        messages: [id],
+        pts: await nextPts(),
+        pts_count: 1
+      };
+    }
+    const {users, chats} = await datasetPeers();
+    return {_: 'updates', updates: [update], users, chats, date: nowDate(), seq: 0};
+  },
+
+  // * unpin everything in a peer (the pinned bar's own menu entry).
+  // * The manager clears the rendered flags itself from the
+  // * affectedHistory answer; the stored flags are cleared here so a
+  // * reload agrees. pts_count 0 keeps the pts machine untouched,
+  // * the same echo the delete handlers use.
+  'messages.unpinAllMessages': async(params) => {
+    const peerId = inputPeerToPeerId(params?.peer);
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: unpinAllMessages without a peer');
+    }
+    const records = await LocalDb.getMessagesByPeer(peerId);
+    let count = 0;
+    for(const record of records) {
+      if(record.message?.pFlags?.pinned) {
+        delete record.message.pFlags.pinned;
+        await LocalDb.put('messages', record);
+        count++;
+      }
+    }
+    return {
+      _: 'messages.affectedHistory',
+      pts: await currentPts(),
+      pts_count: 0,
+      count,
+      offset: 0
     };
   },
 

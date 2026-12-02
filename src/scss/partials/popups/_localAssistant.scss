@@ -303,3 +303,66 @@
     color: #fff;
   }
 }
+
+// * fix7 (D1): the message-time picker popup and the composer
+// * reminder strip above the input
+.popup-local-time-picker {
+  .local-time-picker {
+    display: flex;
+    flex-direction: column;
+    gap: .75rem;
+    padding: .5rem 0;
+  }
+
+  .local-time-input {
+    width: 100%;
+    padding: .625rem .75rem;
+    font-size: 1rem;
+    color: var(--primary-text-color);
+    background: var(--input-search-background-color, transparent);
+    border: 1px solid var(--secondary-text-color);
+    border-radius: .625rem;
+  }
+
+  .local-time-quick-row {
+    display: flex;
+    gap: .5rem;
+  }
+}
+
+.local-time-strip {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  margin: 0 auto .375rem;
+  padding: .375rem .75rem;
+  max-width: 100%;
+  font-size: .875rem;
+  color: var(--primary-text-color);
+  background: var(--saved-messages-background, rgba(128, 128, 128, .14));
+  border-radius: .625rem;
+  cursor: pointer;
+
+  &.hide {
+    display: none;
+  }
+
+  .local-time-strip-text {
+    flex: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .local-time-strip-clear {
+    flex: none;
+    font-size: .8rem;
+    line-height: 1;
+    padding: .25rem;
+  }
+}
+
+// * fix7 (D3): the contact presence amount field stays compact
+.local-mode-presence-amount {
+  max-width: 7rem;
+}

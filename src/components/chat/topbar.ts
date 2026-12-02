@@ -66,6 +66,7 @@ import createSubmenuTrigger from '@components/createSubmenuTrigger';
 import ButtonMenu, {ButtonMenuItemOptionsVerifiable} from '@components/buttonMenu';
 import {isLocalMode} from '@lib/localMode/seed';
 import showLocalSenderPickerPopup from '@components/popups/localSenderPicker';
+import showLocalOnlineCountPopup from '@components/popups/localOnlineCount';
 import {getCachedFullPeer} from '@stores/fullPeers';
 import Icon from '@components/icon';
 import {getDefaultOptions} from '@components/sidebarLeft/tabs/autoDeleteMessages/options';
@@ -598,6 +599,13 @@ export default class ChatTopbar {
       onClick: () => this.onSwitchSenderClick(),
       verify: () => this.verifySwitchSenderItem()
     }, {
+      // * Local mode (fix7, D4): set the group's displayed online
+      // * count without digging through the profile editor
+      icon: 'group',
+      text: 'LocalMode.SetOnlineCount',
+      onClick: () => this.onSetOnlineCountClick(),
+      verify: () => this.verifySetOnlineCountItem()
+    }, {
       icon: 'videochat',
       text: 'PeerInfo.Action.LiveStream',
       onClick: this.onJoinGroupCallClick,
@@ -976,6 +984,20 @@ export default class ChatTopbar {
   // * Local mode (phase 3): sender switch (item 10)
   private verifySwitchSenderItem = () => {
     return isLocalMode() && this.chat.type === ChatType.Chat && !this.chat.threadId;
+  };
+
+  // * Local mode (fix7, D4): the online-count entry shows on group
+  // * chats (basic groups and supergroups — anywhere the header
+  // * prints an "N online" line)
+  private verifySetOnlineCountItem = () => {
+    return isLocalMode() && !this.peerId.isUser() && !this.chat.threadId;
+  };
+
+  private onSetOnlineCountClick = () => {
+    showLocalOnlineCountPopup({
+      chatId: this.peerId.toChatId(),
+      managers: this.managers
+    });
   };
 
   private onSwitchSenderClick = async() => {

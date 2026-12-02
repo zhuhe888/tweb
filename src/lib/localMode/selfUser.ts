@@ -33,14 +33,25 @@ function farFutureOnlineStatus(): User.user['status'] {
   };
 }
 
-export type LocalUserStatusKind = 'online' | 'offline' | 'recently';
+export type LocalUserStatusKind = 'online' | 'offline' | 'recently' | 'justNow' | 'minutesAgo' | 'hoursAgo' | 'longAgo';
 
 /** Phase 3: the three presence states the local assistant can put on a
  * contact. 'offline' carries a was_online a minute in the past so the
  * subtitle reads "last seen recently"-style times honestly; 'recently'
  * is Telegram's own coarse bucket (userStatusRecently), which is what
- * the client renders for "was online recently". */
-export function buildUserStatus(kind: LocalUserStatusKind): User.user['status'] {
+ * the client renders for "was online recently".
+ *
+ * fix7 (D3): four more tiers for the contact form's presence row,
+ * mapped onto the same userStatus family the way
+ * getUserStatusString() reads them — 'justNow' is an offline status
+ * whose was_online is seconds in the past (<60s renders "just now"),
+ * 'minutesAgo'/'hoursAgo' shift was_online by the given amount
+ * (rendered "last seen N minutes/hours ago"), and 'longAgo' is
+ * userStatusEmpty, which falls into the reader's default branch
+ * ("last seen a long time ago"). was_online is an absolute timestamp,
+ * so the relative tiers drift with real time exactly like they do
+ * for real accounts. */
+export function buildUserStatus(kind: LocalUserStatusKind, amount?: number): User.user['status'] {
   switch(kind) {
     case 'online':
       return farFutureOnlineStatus();
@@ -52,6 +63,25 @@ export function buildUserStatus(kind: LocalUserStatusKind): User.user['status'] 
     case 'recently':
       return {
         _: 'userStatusRecently'
+      };
+    case 'justNow':
+      return {
+        _: 'userStatusOffline',
+        was_online: tsNow(true) - 30
+      };
+    case 'minutesAgo':
+      return {
+        _: 'userStatusOffline',
+        was_online: tsNow(true) - Math.max(1, Math.floor(amount || 1)) * 60
+      };
+    case 'hoursAgo':
+      return {
+        _: 'userStatusOffline',
+        was_online: tsNow(true) - Math.max(1, Math.floor(amount || 1)) * 3600
+      };
+    case 'longAgo':
+      return {
+        _: 'userStatusEmpty'
       };
   }
 }
@@ -107,9 +137,11 @@ export type LocalUserOptions = {
   firstName: string,
   lastName?: string,
   phone?: string,
+  username?: string,
   premium?: boolean,
   photoFileId?: number,
   statusKind?: LocalUserStatusKind,
+  statusAmount?: number,
   emojiStatusDocumentId?: number
 };
 
@@ -122,11 +154,19 @@ export function buildLocalUser(options: LocalUserOptions): User.user {
     pFlags: options.premium ? {premium: true} : {},
     id: options.id,
     first_name: options.firstName,
-    status: buildUserStatus(options.statusKind || 'online')
+    status: buildUserStatus(options.statusKind || 'online', options.statusAmount)
   };
 
   if(options.lastName) {
     user.last_name = options.lastName;
+  }
+
+  // * fix7 (D2): the contact's username — a plain `username` field is
+  // * all the upstream readers consult (getPeerActiveUsernames falls
+  // * back to it when there is no collectible `usernames` list), and
+  // * it is what the composer's mention picker inserts as @username
+  if(options.username) {
+    user.username = options.username;
   }
 
   if(options.phone) {

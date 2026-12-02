@@ -1,4 +1,6 @@
 import RichMessageInput, {RichMessageInputController} from '@components/richMessageInput';
+import {isLocalMode} from '@lib/localMode/seed';
+import showLocalTimePickerPopup from '@components/popups/localTimePicker';
 import type {RichMediaUploadServices} from '@components/richMessageInput/media';
 import createAiEditorContext from '@components/chat/inputState/createAiEditorContext';
 import {
@@ -593,6 +595,12 @@ export default class ChatInput {
   private goPollVoteUnreadBadge: HTMLElement;
   private btnScheduled: HTMLButtonElement;
 
+  // * local mode (fix7, D1): the message-time clock button and its
+  // * reminder strip — only constructed on a local account
+  private btnLocalTime: HTMLButtonElement;
+  private localTimeStrip: HTMLDivElement;
+  private localTimeStripText: HTMLSpanElement;
+
   private btnPreloader: HTMLButtonElement;
 
   private saveDraftDebounced: DebounceReturnType<() => void>;
@@ -1168,6 +1176,73 @@ export default class ChatInput {
       this.goMentionUnreadBadge = badge;
       this.goMentionBtn = btn;
     }
+  }
+
+  // * local mode (fix7, D1): the clock button at the left of the
+  // * composer and the reminder strip above it. The button opens the
+  // * time picker; the strip shows the peer's active override (the
+  // * data layer stamps every send into this chat with it), clicking
+  // * the strip reopens the picker and its ✕ clears the override.
+  // * Constructed only on a local account — a real account's composer
+  // * is untouched. The strip is appended to rowsWrapper by the
+  // * constructor, right before newMessageWrapper, so it stacks with
+  // * the reply row and the sender-switch plate without overlapping
+  // * them (each is its own row in the same wrapper).
+  private constructLocalTimeControls() {
+    this.btnLocalTime = this.createButtonIcon('schedule btn-local-time float', {noRipple: true, ariaLabel: 'LocalMode.MessageTime'});
+
+    const openPicker = () => {
+      showLocalTimePickerPopup({
+        peerId: this.chat.peerId,
+        managers: this.managers,
+        onApply: () => this.refreshLocalTimeStrip()
+      });
+    };
+    attachClickEvent(this.btnLocalTime, openPicker, {listenerSetter: this.listenerSetter});
+
+    this.localTimeStrip = document.createElement('div');
+    this.localTimeStrip.classList.add('local-time-strip', 'hide');
+    const text = document.createElement('span');
+    text.classList.add('local-time-strip-text');
+    const clearBtn = document.createElement('button');
+    clearBtn.classList.add('btn-icon', 'local-time-strip-clear');
+    clearBtn.textContent = '✕';
+    this.localTimeStrip.append(text, clearBtn);
+    this.localTimeStripText = text;
+
+    attachClickEvent(this.localTimeStrip, openPicker, {listenerSetter: this.listenerSetter});
+    attachClickEvent(clearBtn, (e) => {
+      e.stopPropagation();
+      Promise.resolve(this.managers.appMessagesManager.localModeSetMessageTimeOverride(this.chat.peerId, 0))
+      .catch(() => {})
+      .then(() => this.refreshLocalTimeStrip());
+    }, {listenerSetter: this.listenerSetter});
+
+    this.refreshLocalTimeStrip();
+  }
+
+  private refreshLocalTimeStrip() {
+    if(!this.localTimeStrip) {
+      return;
+    }
+
+    const middleware = this.getMiddleware();
+    Promise.resolve(this.managers.appMessagesManager.localModeGetMessageTimeOverride(this.chat.peerId)).then((state) => {
+      if(!middleware()) {
+        return;
+      }
+
+      const date = state?.date || 0;
+      if(date) {
+        const d = new Date(date * 1000);
+        const pad = (n: number) => String(n).padStart(2, '0');
+        const formatted = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        replaceContent(this.localTimeStripText, i18n('LocalMode.TimeOverrideActive', [formatted]));
+        this.localTimeStrip.classList.remove('hide');
+      } else {
+        this.localTimeStrip.classList.add('hide');
+      }
+    }).catch(() => {});
   }
 
   private constructScheduledButton() {
@@ -1758,7 +1833,14 @@ export default class ChatInput {
     this.fileInput.multiple = true;
     this.fileInput.style.display = 'none';
 
-    this.richMessageInput.mountAccessories([this.botCommandsToggle, this.attachMenu].filter(Boolean), [
+    // * local mode (fix7, D1): the clock button joins the LEFT
+    // * accessories, beside the attach menu — private and group
+    // * composers alike (ChatInput is shared by both)
+    if(isLocalMode()) {
+      this.constructLocalTimeControls();
+    }
+
+    this.richMessageInput.mountAccessories([this.botCommandsToggle, this.attachMenu, this.btnLocalTime].filter(Boolean), [
       this.btnScheduled,
       this.btnToggleReplyMarkup,
       this.btnSuggestPost,
@@ -1780,6 +1862,9 @@ export default class ChatInput {
     if(!this.excludeParts.commandsHelper) this.commandsHelper = new CommandsHelper(this.rowsWrapper, this.autocompleteHelperController, this, this.managers);
     this.mentionsHelper = new MentionsHelper(this.rowsWrapper, this.autocompleteHelperController, this, this.managers);
     this.inlineHelper = new InlineHelper(this.rowsWrapper, this.autocompleteHelperController, this.chat, this.managers);
+    // * local mode (fix7, D1): the time-override reminder strip is a
+    // * row of its own directly above the message input
+    if(this.localTimeStrip) this.rowsWrapper.append(this.localTimeStrip);
     this.rowsWrapper.append(this.newMessageWrapper);
 
     this.btnCancelRecord = this.createButtonIcon('bin_filled btn-circle btn-record-cancel chat-input-secondary-button chat-secondary-button', {ariaLabel: 'Delete'});

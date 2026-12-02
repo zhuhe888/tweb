@@ -47,7 +47,7 @@ import {avatarNew} from '@components/avatarNew';
 import CheckboxFieldTsx from '@components/checkboxFieldTsx';
 import RowTsx from '@components/rowTsx';
 import {attachClickEvent} from '@helpers/dom/clickEvent';
-import {toastNew} from '@components/toast';
+import {toast, toastNew} from '@components/toast';
 import {i18n} from '@lib/langPack';
 import ListenerSetter from '@helpers/listenerSetter';
 import rootScope from '@lib/rootScope';
@@ -206,6 +206,32 @@ export default function showLocalAssistantPopup(): void {
     });
     contactPhoneNumber.container.classList.add('local-mode-phone-number');
 
+    // * fix7 (D2): the contact's username — @mentions in groups
+    // * insert it, and the profile shows it, once stored
+    const contactUsername = new InputField({
+      label: 'LocalMode.Username',
+      name: 'local-mode-contact-username',
+      maxLength: 32
+    });
+
+    // * fix7 (D3): the contact's presence tier — five states mapped
+    // * onto the userStatus family in the data layer. Applied on save
+    // * only when the row was touched, so editing a name never
+    // * silently rewrites a stored status
+    const [contactPresence, setContactPresence] = createSignal<'online' | 'justNow' | 'minutesAgo' | 'hoursAgo' | 'longAgo'>('online');
+    const [contactPresenceTouched, setContactPresenceTouched] = createSignal(false);
+    const contactPresenceAmount = new InputField({
+      label: 'LocalMode.Presence',
+      name: 'local-mode-contact-presence-amount',
+      maxLength: 4
+    });
+    contactPresenceAmount.container.classList.add('local-mode-presence-amount');
+    type ContactPresenceKind = 'online' | 'justNow' | 'minutesAgo' | 'hoursAgo' | 'longAgo';
+    const pickContactPresence = (kind: ContactPresenceKind) => {
+      setContactPresence(kind);
+      setContactPresenceTouched(true);
+    };
+
     const contactAvatar = avatarNew({
       middleware,
       size: 100,
@@ -243,10 +269,23 @@ export default function showLocalAssistantPopup(): void {
           firstName: contactFirstName.value.trim(),
           lastName: contactLastName.value.trim() || undefined,
           phone,
+          // * fix7 (D2): always submitted — an empty field clears a
+          // * stored username on edit
+          username: contactUsername.value.trim(),
           premium: contactPremium(),
           photo: contactPhoto,
           userId: editingUserId() as UserId | undefined
         });
+
+        // * fix7 (D3): apply the presence tier when the row was used
+        if(contactPresenceTouched()) {
+          const amount = Math.max(1, Math.floor(Number(contactPresenceAmount.value) || 1));
+          await managers.appUsersManager.localModeSetUserStatus(
+            user.id as UserId,
+            contactPresence(),
+            amount
+          ).catch(() => {});
+        }
 
         toastNew({langPackKey: 'LocalMode.ContactCreated'});
         context.hide();
@@ -512,7 +551,10 @@ export default function showLocalAssistantPopup(): void {
         toastNew({langPackKey: 'LocalMode.PackImported'});
         await refreshIcons();
       } catch(err) {
-        toastNew({text: String((err as Error)?.message || err)});
+        // * fix7 (C3): toastNew only understands langPackKey — passing
+        // * a raw text rendered an EMPTY toast (twtest12). Raw error
+        // * strings go through toast(), which takes the string itself.
+        toast(String((err as Error)?.message || err));
       }
       packImportBtn.disabled = false;
     };
@@ -536,7 +578,11 @@ export default function showLocalAssistantPopup(): void {
           toastNew({langPackKey: 'LocalMode.PackImported'});
           await refreshIcons();
         } catch(err) {
-          toastNew({text: String((err as Error)?.message || err)});
+          // * fix7 (C3): same empty-toast defect as the online path —
+          // * the folder validator's Chinese messages (missing
+          // * manifest / malformed manifest / missing files) must
+          // * reach the screen verbatim, via toast()
+          toast(String((err as Error)?.message || err));
         }
         packImportFolderBtn.disabled = false;
       });
@@ -640,6 +686,27 @@ export default function showLocalAssistantPopup(): void {
             const split = splitPhone(user.phone);
             contactCountryCode.value = split.code;
             contactPhoneNumber.value = split.number;
+            // * fix7 (D2/D3): prefill the username and show the
+            // * stored presence tier (display only — the tier is
+            // * applied on save solely when the row was touched)
+            contactUsername.value = (user as any).username || '';
+            const status = (user as any).status;
+            if(status?._ === 'userStatusOnline') {
+              setContactPresence('online');
+            } else if(status?._ === 'userStatusOffline' && status.was_online) {
+              const delta = Math.max(0, Math.floor(Date.now() / 1000) - status.was_online);
+              if(delta < 60) {
+                setContactPresence('justNow');
+              } else if(delta < 3600) {
+                setContactPresence('minutesAgo');
+                contactPresenceAmount.value = String(Math.max(1, Math.round(delta / 60)));
+              } else {
+                setContactPresence('hoursAgo');
+                contactPresenceAmount.value = String(Math.max(1, Math.round(delta / 3600)));
+              }
+            } else {
+              setContactPresence('longAgo');
+            }
             setContactPremium(!!user.pFlags.premium);
             contactAvatar.render({peerTitle: name});
           }, () => {});
@@ -716,6 +783,33 @@ export default function showLocalAssistantPopup(): void {
           {contactCountryCode.container}
           {contactPhoneNumber.container}
         </div>
+        {contactUsername.container}
+        <div class="local-mode-sub-title">{i18n('LocalMode.Presence')}</div>
+        <div class="local-mode-presence-row">
+          <button
+            class={`btn-primary ${contactPresence() === 'online' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`}
+            onClick={() => pickContactPresence('online')}
+          >{i18n('LocalMode.PresenceOnline')}</button>
+          <button
+            class={`btn-primary ${contactPresence() === 'justNow' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`}
+            onClick={() => pickContactPresence('justNow')}
+          >{i18n('LocalMode.PresenceJustNow')}</button>
+          <button
+            class={`btn-primary ${contactPresence() === 'minutesAgo' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`}
+            onClick={() => pickContactPresence('minutesAgo')}
+          >{i18n('LocalMode.PresenceMinutesAgo')}</button>
+          <button
+            class={`btn-primary ${contactPresence() === 'hoursAgo' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`}
+            onClick={() => pickContactPresence('hoursAgo')}
+          >{i18n('LocalMode.PresenceHoursAgo')}</button>
+          <button
+            class={`btn-primary ${contactPresence() === 'longAgo' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`}
+            onClick={() => pickContactPresence('longAgo')}
+          >{i18n('LocalMode.PresenceLongAgo')}</button>
+        </div>
+        <Show when={contactPresence() === 'minutesAgo' || contactPresence() === 'hoursAgo'}>
+          {contactPresenceAmount.container}
+        </Show>
         {/* the toggle control itself is pointer-events: none by design
             (.checkbox-field-toggle in _checkbox.scss) — it only ever
             receives clicks through a native Row, which renders as a

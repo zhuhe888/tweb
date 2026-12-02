@@ -201,6 +201,11 @@
   }
 
   .local-sender-plate-back {
+    // * fix5: the button also carries the stock .btn-primary class,
+    // * whose width: 100% stretched its click box across the whole
+    // * plate (674px in twtest10 item 12), swallowing the label
+    // * clicks that reopen the sender picker — pin it to content
+    width: auto;
     height: 2rem;
     padding: 0 .875rem;
     border-radius: 1rem;

@@ -499,6 +499,11 @@ export default function showLocalAssistantPopup(): void {
       const match = link.match(/(addstickers|addemoji)\/([A-Za-z0-9_]+)/);
       if(!match) {
         packLinkField.setError();
+        // * fix8 (defect 6b): the red field alone read as "no
+        // * feedback at all" in twtest13 — every early return in
+        // * this handler now also raises a toast, like the
+        // * missing-token branch below already did
+        toastNew({langPackKey: 'LocalMode.NeedPackLink'});
         return;
       }
       const token = botTokenField.value.trim();

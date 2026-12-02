@@ -2094,6 +2094,23 @@ export default class DialogsStorage extends AppManager {
         });
       }
 
+      // * local mode (fix6): getTopMessages resolves null when its
+      // * middleware was superseded by a newer list request. At cold
+      // * start in local mode the answers are instant, so two
+      // * getDialogs calls overlap almost every launch and the older
+      // * one landed here, dying on `result.count` as a worker
+      // * pageerror ("Cannot read properties of null (reading
+      // * 'count')"). A superseded page is simply empty — the newer
+      // * request renders the real one.
+      if(!result) {
+        return {
+          dialogs: [] as typeof curDialogStorage,
+          count: curDialogStorage.length,
+          isTopEnd: false,
+          isEnd: false
+        };
+      }
+
       const folder = this.getFolder(filterId);
       folder.count = result.count;
 

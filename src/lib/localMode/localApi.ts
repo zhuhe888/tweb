@@ -98,7 +98,8 @@
  *   solid/gradient wallpapers (no document needed); messages.
  *   setChatWallPaper persists the choice per peer in the meta store and
  *   the full-object handlers (users.getFullUser, messages.getFullChat,
- *   channels.getFullChannel) surface it as chat_wallpaper.
+ *   channels.getFullChannel) surface it as `wallpaper` (fix5: the layer
+ *   field name — the original `chat_wallpaper` was read by nothing).
  * - Stickers: one bundled pack built from the same built-in assets
  *   (messages.getAllStickers / getStickerSet); sending a sticker is
  *   sendMedia with inputMediaDocument, resolved through the document
@@ -173,6 +174,12 @@ export function isLocalModeId(id: number | string | undefined | null): boolean {
 export type LocalModeHooks = {
   processLocalUpdate: (update: Update) => void,
   reloadConversation: (peerId: number) => Promise<any> | void,
+  /** fix5: feed a whole Updates container through processUpdateMessage.
+   * Needed by handlers whose RPC answer the managers do NOT process
+   * (messages.deleteChat returns a bare Bool) but whose effect the
+   * frontend only learns from updates — the same push the real server
+   * sends alongside the answer. */
+  processUpdateMessage?: (updates: any) => void,
   /** phase 3: dispatch a 'connection_status_change' payload on rootScope
    * (see announceLocalConnected) */
   dispatchConnectionStatus?: (status: any) => void
@@ -359,7 +366,13 @@ function buildConfig(): Config.config {
     img_search_username: 'bing',
     caption_length_max: 1024,
     message_length_max: 4096,
-    webfile_dc_id: 4
+    webfile_dc_id: 4,
+    // * fix5: appReactionsManager.getQuickReaction reads
+    // * reactions_default off the config and casts the result straight
+    // * to a Reaction; with the field absent it returned undefined and
+    // * unshiftQuickReactionInner crashed reading `._` of it whenever a
+    // * context menu asked for the quick reaction (twtest10 pageerror).
+    reactions_default: {_: 'reactionEmoji', emoticon: '👍'}
   };
 }
 
@@ -1312,7 +1325,11 @@ const handlers: {[method: string]: LocalHandler} = {
     const fullUser = buildUserFull(user);
     const wallPaper = await chatWallPaperFor(user.id);
     if(wallPaper) {
-      (fullUser as any).chat_wallpaper = wallPaper;
+      // * fix5: the full peer's field is `wallpaper` — the old
+      // * `chat_wallpaper` name is read by nothing, so an applied
+      // * wallpaper survived in the registry but never came back on
+      // * reload (twtest10 item 10)
+      (fullUser as any).wallpaper = wallPaper;
     }
     if(user.id === LOCAL_SELF_USER_ID) {
       // * the bio set through account.updateProfile lives in the meta store
@@ -1501,7 +1518,7 @@ const handlers: {[method: string]: LocalHandler} = {
         pFlags: {},
         id: chatId,
         about: abouts[String(chatId)] || '',
-        ...(groupWallPaper ? {chat_wallpaper: groupWallPaper} : {}),
+        ...(groupWallPaper ? {wallpaper: groupWallPaper} : {}),
         participants: {
           _: 'chatParticipants',
           chat_id: chatId,
@@ -2554,11 +2571,22 @@ async function buildUpdatesForSent(peerId: number, messages: any[]): Promise<any
   const chat = peerId < 0 ? await resolveChat(-peerId) : undefined;
   const isChannel = chat?._ === 'channel';
   const updates: any[] = [];
-  for(const message of messages) {
-    const pts = await nextPts();
-    updates.push(isChannel ?
-      {_: 'updateNewChannelMessage', message, pts, pts_count: 1} :
-      {_: 'updateNewMessage', message, pts, pts_count: 1});
+  for(let i = 0; i < messages.length; i++) {
+    const message = messages[i];
+    if(isChannel) {
+      // * fix5: a channel update must carry the CHANNEL's pts, not the
+      // * shared counter. saveLocalMessage has already bumped chat.pts
+      // * once per saved message by the time this runs, so the batch
+      // * reports ascending values ending at chat.pts. The global value
+      // * made processUpdate see a pts hole against the channel state
+      // * on every send and answer with a spurious difference fetch
+      // * (twtest10 pageerror family: channel pts incoherence).
+      const pts = ((chat as any).pts || messages.length) - (messages.length - 1 - i);
+      updates.push({_: 'updateNewChannelMessage', message, pts, pts_count: 1});
+    } else {
+      const pts = await nextPts();
+      updates.push({_: 'updateNewMessage', message, pts, pts_count: 1});
+    }
   }
   const {users, chats} = await datasetPeers();
   return {_: 'updates', updates, users, chats, date: nowDate(), seq: 0};
@@ -2867,16 +2895,23 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
         continue;
       }
       const doc = buildDocumentObject(+entry[0], entry[1]);
+      // * fix5: the layer-233 availableReaction shape — the emoticon
+      // * lives in `reaction` (not `emoticon`) and the animations are
+      // * *_animation (not *_icon). The old field names left
+      // * select_animation undefined, and reactionsMenu.renderReactions
+      // * crashed reading `.id` of it on every right-click (twtest10
+      // * item 9, a fix4-exposed regression: fix4's reaction reads made
+      // * the menu reach renderReactions for the first time).
       reactions.push({
         _: 'availableReaction',
         pFlags: {},
-        emoticon: alt,
+        reaction: alt,
         title: alt,
         static_icon: doc,
-        appear_icon: doc,
-        select_icon: doc,
-        activate_icon: doc,
-        effect_icon: doc,
+        appear_animation: doc,
+        select_animation: doc,
+        activate_animation: doc,
+        effect_animation: doc,
         around_animation: doc,
         center_icon: doc
       });
@@ -3057,9 +3092,9 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
       }
     });
 
-    const update: any = {_: 'updatePeerWallPaper', peer: await outputPeer(peerId)};
+    const update: any = {_: 'updatePeerWallpaper', pFlags: {}, peer: await outputPeer(peerId)};
     if(wallPaper) {
-      update.wall_paper = wallPaper;
+      update.wallpaper = wallPaper;
     }
     const {users, chats} = await datasetPeers();
     return {_: 'updates', updates: [update], users, chats, date: nowDate(), seq: 0};
@@ -3247,7 +3282,7 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
     };
     const wallPaper = await chatWallPaperFor(-chatId);
     if(wallPaper) {
-      fullChat.chat_wallpaper = wallPaper;
+      fullChat.wallpaper = wallPaper;
     }
     return {_: 'messages.chatFull', full_chat: fullChat, chats: [channel], users};
   },
@@ -3364,7 +3399,10 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
     const {users} = await datasetPeers();
     const updates: any[] = [];
     if(serviceMessage) {
-      updates.push({_: 'updateNewChannelMessage', message: serviceMessage, pts: await nextPts(), pts_count: 1});
+      // * fix5: the channel's own pts (applyChatPhoto's saveLocalMessage
+      // * already bumped it), not the shared counter — see
+      // * buildUpdatesForSent for why the two must not be mixed
+      updates.push({_: 'updateNewChannelMessage', message: serviceMessage, pts: (updated as any)?.pts || 1, pts_count: 1});
     }
     return {_: 'updates', updates, users, chats: updated ? [updated] : [], date: nowDate(), seq: 0};
   },
@@ -3874,14 +3912,19 @@ const phase3Handlers3: {[method: string]: LocalHandler} = {
     await retopPeerDialog(peerId);
 
     const {users, chats} = await datasetPeers();
+    // * fix5: deletions do not advance the channel's pts — the update
+    // * re-anchors the channel state at its current value (pts_count 0)
+    // * instead of stamping the shared counter on it, which processUpdate
+    // * read as a pts hole (see buildUpdatesForSent)
+    const channel = await resolveChat(chatId);
     return {
       _: 'updates',
       updates: deletedIds.length ? [{
         _: 'updateDeleteChannelMessages',
         channel_id: chatId,
         messages: deletedIds,
-        pts: await nextPts(),
-        pts_count: 1
+        pts: (channel as any)?.pts || 1,
+        pts_count: 0
       }] : [],
       users,
       chats,
@@ -3905,20 +3948,26 @@ const phase3Handlers3: {[method: string]: LocalHandler} = {
     });
     await LocalDb.delete('dialogs', -chatId);
 
+    // * fix5: the answer must move the FRONTEND dialog too, not just
+    // * the backend stores (twtest10 items 7/8: the row survived in
+    // * the list and after reload). The dialog drop on the frontend
+    // * runs off the saved chat object: appMessagesManager's
+    // * onUpdateChannel drops the dialog when the channel is no longer
+    // * "in chat", and dialogsStorage drops it on 'chat_update' when
+    // * canSaveDialog sees pFlags.left. So the answer carries an
+    // * updateChannel plus the channel itself flagged left — the
+    // * shape a real leave returns. The old updateChannelParticipant
+    // * + unchanged chat changed nothing the list reads.
+    const leftChannel = {...channel, pFlags: {...(channel as any).pFlags, left: true}};
     const {users} = await datasetPeers();
     return {
       _: 'updates',
       updates: [{
-        _: 'updateChannelParticipant',
-        channel_id: chatId,
-        date: nowDate(),
-        actor_id: LOCAL_SELF_USER_ID,
-        user_id: LOCAL_SELF_USER_ID,
-        pFlags: {left: true},
-        qts: 0
+        _: 'updateChannel',
+        channel_id: chatId
       }],
       users,
-      chats: [channel],
+      chats: [leftChannel],
       date: nowDate(),
       seq: 0
     };
@@ -3938,7 +3987,29 @@ const phase3Handlers3: {[method: string]: LocalHandler} = {
     await updateRegistry<number[]>('channelMembers', (entries) => {
       delete entries[String(chatId)];
     });
-    return {_: 'updates', updates: [], users: [], chats: [], date: nowDate(), seq: 0};
+    // * fix5: same frontend-dialog problem as leaveChannel, worse —
+    // * the old answer was an empty updates container, so nothing at
+    // * all reached the list. A deleted channel is answered with a
+    // * channelForbidden stand-in (plus updateChannel): saveApiChats
+    // * dispatches 'chat_update' for the changed chat and
+    // * dialogsStorage.canSaveDialog rejects channelForbidden, which
+    // * drops the frontend dialog in-session and from its IDB store.
+    return {
+      _: 'updates',
+      updates: [{
+        _: 'updateChannel',
+        channel_id: chatId
+      }],
+      users: [],
+      chats: [{
+        _: 'channelForbidden',
+        id: chatId,
+        access_hash: (channel as any).access_hash,
+        title: channel.title
+      }],
+      date: nowDate(),
+      seq: 0
+    };
   },
 
   // * leaving a basic group runs through deleteChatUser(self); the
@@ -3961,9 +4032,14 @@ const phase3Handlers3: {[method: string]: LocalHandler} = {
       // * group), so leaving and disbanding are the same operation:
       // * twtest9 item 16 failed because this handler deleted only the
       // * dialog record and left the chat + all messages behind. Do the
-      // * full delete messages.deleteChat does, and answer with a
-      // * chatForbidden stand-in so the live session swaps the cached
-      // * chat the same way a server leave does.
+      // * full delete messages.deleteChat does.
+      // * fix5: the chatForbidden stand-in fix4 answered with does NOT
+      // * drop the frontend dialog — dialogsStorage.canSaveDialog
+      // * deliberately keeps basic-group chatForbidden rows ("stays
+      // * for chat where you're kicked"), so twtest10 item 7 still
+      // * showed the row. What drops it is the chat itself flagged
+      // * left: 'chat_update' fires for the changed chat and
+      // * canSaveDialog rejects any chat with pFlags.left.
       await deletePeerMessages(-chat.id);
       await deletePeerDialogAndStories(-chat.id);
       await LocalDb.delete('chats', chat.id);
@@ -3976,7 +4052,7 @@ const phase3Handlers3: {[method: string]: LocalHandler} = {
           user_id: userId
         }],
         users,
-        chats: [{_: 'chatForbidden', id: chat.id, title: chat.title}],
+        chats: [{...chat, pFlags: {...(chat as any).pFlags, left: true}}],
         date: nowDate(),
         seq: 0
       };
@@ -4005,6 +4081,26 @@ const phase3Handlers3: {[method: string]: LocalHandler} = {
     await deletePeerMessages(-chat.id);
     await deletePeerDialogAndStories(-chat.id);
     await LocalDb.delete('chats', chat.id);
+    // * fix5: appChatsManager.deleteChat does not process this
+    // * method's answer (the contract is a bare Bool), so the dialog
+    // * drop has to be pushed through the updates pipeline the way
+    // * the real server pushes it alongside the answer — the same
+    // * left-flagged chat shape deleteChatUser(self) answers with,
+    // * which is what makes dialogsStorage drop the frontend dialog
+    // * (twtest10 items 7/8 family).
+    const {users} = await datasetPeers();
+    localHooks?.processUpdateMessage?.({
+      _: 'updates',
+      updates: [{
+        _: 'updateChatParticipantDelete',
+        chat_id: chat.id,
+        user_id: LOCAL_SELF_USER_ID
+      }],
+      users,
+      chats: [{...chat, pFlags: {...(chat as any).pFlags, left: true}}],
+      date: nowDate(),
+      seq: 0
+    });
     return {_: 'boolTrue'};
   },
 
@@ -4183,12 +4279,14 @@ const phase3Handlers4: {[method: string]: LocalHandler} = {
 
   // * paid reactions have no local economy; the manager reads
   // * updates[0] as updatePaidReactionPrivacy and adopts its privacy —
-  // * "default" is the honest local state
+  // * "default" is the honest local state. fix5: the layer-233 field
+  // * is `private` (appReactionsManager.onUpdatePaidReactionPrivacy
+  // * reads update.private); fix4 wrote `privacy`, which nothing read
   'messages.getPaidReactionPrivacy': async() => ({
     _: 'updates',
     updates: [{
       _: 'updatePaidReactionPrivacy',
-      privacy: {_: 'paidReactionPrivacyDefault'}
+      private: {_: 'paidReactionPrivacyDefault'}
     }],
     users: [],
     chats: [],
@@ -4201,14 +4299,19 @@ const phase3Handlers4: {[method: string]: LocalHandler} = {
     const peerId = inputPeerToPeerId(params?.peer);
     const records = peerId !== undefined ? await LocalDb.getMessagesByPeer(peerId) : [];
     const messages = records.map((record) => record.message);
-    return {
-      _: 'messages.searchCounters',
-      counters: (params?.filters || []).map((filter: any) => ({
-        _: 'searchCounter',
-        filter,
-        count: messages.filter((message) => countMessageForFilter(message, filter?._)).length
-      }))
-    };
+    // * fix5: layer 233 declares this method's result as a bare
+    // * Array<MessagesSearchCounter> — appMessagesManager
+    // * .makeSearchCountersExact calls .some() on it directly (the
+    // * twtest10 pageerror `n.some is not a function`), and each
+    // * counter's constructor is 'messages.searchCounter'. The fix4
+    // * handler wrapped the array in a messages.searchCounters object
+    // * with 'searchCounter' elements; both halves were wrong.
+    return (params?.filters || []).map((filter: any) => ({
+      _: 'messages.searchCounter',
+      pFlags: {},
+      filter,
+      count: messages.filter((message) => countMessageForFilter(message, filter?._)).length
+    }));
   }
 };
 

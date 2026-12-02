@@ -65,6 +65,19 @@
  * - The native Settings -> Edit Profile save path works: account.
  *   updateProfile / updateUsername / checkUsername update the stored
  *   self object (the bio is kept in the meta store, see getFullUser).
+  *
+   * Phase 2B fix3 (group history after reload):
+    * - Message ids are ACCOUNT-WIDE unique (one counter in the meta store,
+*   nextMessageId), NOT per-peer. The client keeps every legacy server id
+ *   (mid < 2^32) in ONE global history storage keyed by mid alone
+ *   (isGlobalHistoryMessageId + setMessageToStorage's global mirror, and
+  *   getMessageFromStorage redirects history reads there), because real
+ *   Telegram server ids for private chats and basic groups are unique
+ *   account-wide. Per-peer ids (both peers starting at 1) made two
+ *   different messages share mid 1 and mid 2: whichever peer's history
+ *   was saved last won the global slot, so the other peer's bubbles
+ *   showed the wrong message (or nothing) after a reload, and dialog
+ *   previews crossed the same way. See PHASE2B-FIX3-REPORT.md.
  */
 
 import type {Chat, Config, LangPackLanguage, Update, User} from '@layer';
@@ -145,6 +158,7 @@ function ensureCounters(): Promise<LocalCountersRecord> {
       userSeq: LOCAL_USER_SEQ_START,
       chatSeq: LOCAL_CHAT_SEQ_START,
       fileSeq: LOCAL_FILE_SEQ_START,
+      msgSeq: 0,
       pts: 1
     };
     if(!stored) {
@@ -376,24 +390,34 @@ async function findUserByPhone(phone: string): Promise<User.user | undefined> {
 
 // * --- messages & dialogs in the dataset ---
 
-const lastMessageIdByPeer = new Map<number, number>();
+/** Account-wide monotonically increasing message id (fix3). It MUST be
+ * global, not per-peer: the client stores every legacy server id in one
+ * global history storage keyed by mid alone (see the header note), so
+ * two peers handing out the same ids made their messages overwrite each
+ * other there. One counter in the meta store, same pattern as userSeq /
+ * chatSeq / fileSeq. Profiles created before fix3 have no msgSeq field:
+ * it is seeded once from the highest id already stored, so new ids never
+ * collide with stored ones (stored colliding pairs from the old per-peer
+ * scheme stay colliding — only fresh profiles are fully clean).
+ * The seeding runs behind a single-flight promise so concurrent callers
+ * cannot allocate the same first id; after that the increment is
+ * synchronous on the cached counters object, like nextChatId. */
+let msgSeqSeedPromise: Promise<void> | undefined;
 
-/** Per-peer monotonically increasing message id (design doc §3.2). The
- * in-memory map is the runtime authority; the messages store re-seeds it
- * after a worker restart. */
-async function nextMessageId(peerId: number): Promise<number> {
-  const known = lastMessageIdByPeer.get(peerId);
-  if(known !== undefined) {
-    const next = known + 1;
-    lastMessageIdByPeer.set(peerId, next);
-    return next;
+async function nextMessageId(): Promise<number> {
+  const counters = await ensureCounters();
+  if(counters.msgSeq === undefined) {
+    msgSeqSeedPromise ??= (async() => {
+      const records = await LocalDb.getAll<LocalMessageRecord>('messages');
+      const max = records.reduce((acc, record) => Math.max(acc, record.id), 0);
+      counters.msgSeq = max;
+      persistCounters();
+    })();
+    await msgSeqSeedPromise;
   }
-
-  const records = await LocalDb.getMessagesByPeer(peerId);
-  const max = records.reduce((acc, record) => Math.max(acc, record.id), 0);
-  const next = max + 1;
-  lastMessageIdByPeer.set(peerId, next);
-  return next;
+  counters.msgSeq += 1;
+  persistCounters();
+  return counters.msgSeq;
 }
 
 async function ensureDialogRecord(peerId: number, date: number): Promise<LocalDialogRecord> {
@@ -433,7 +457,6 @@ async function saveLocalMessage(
     record.randomId = options.randomId;
   }
   await LocalDb.put('messages', record);
-  lastMessageIdByPeer.set(peerId, Math.max(lastMessageIdByPeer.get(peerId) || 0, message.id));
 
   const dialog: LocalDialogRecord = {
     peerId,
@@ -635,7 +658,7 @@ export async function injectPeerMessage(
   }
 
   const message = buildTextMessage({
-    id: await nextMessageId(peerId),
+    id: await nextMessageId(),
     peer: await outputPeer(peerId),
     fromId,
     out: false,
@@ -1203,7 +1226,7 @@ const handlers: {[method: string]: LocalHandler} = {
     }
 
     const message = buildTextMessage({
-      id: await nextMessageId(peerId),
+      id: await nextMessageId(),
       peer: await outputPeer(peerId),
       fromId: LOCAL_SELF_USER_ID,
       out: true,
@@ -1367,7 +1390,7 @@ const handlers: {[method: string]: LocalHandler} = {
     const serviceMessage: any = {
       _: 'messageService',
       pFlags: {out: true},
-      id: await nextMessageId(peerId),
+      id: await nextMessageId(),
       from_id: peerUserPeer(LOCAL_SELF_USER_ID),
       peer_id: {_: 'peerChat', chat_id: chatId},
       date,

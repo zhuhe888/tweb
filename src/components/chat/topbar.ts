@@ -64,6 +64,8 @@ import {wrapAsyncClickHandler} from '@helpers/wrapAsyncClickHandler';
 import liteMode from '@helpers/liteMode';
 import createSubmenuTrigger from '@components/createSubmenuTrigger';
 import ButtonMenu, {ButtonMenuItemOptionsVerifiable} from '@components/buttonMenu';
+import {isLocalMode} from '@lib/localMode/seed';
+import showLocalSenderPickerPopup from '@components/popups/localSenderPicker';
 import {getCachedFullPeer} from '@stores/fullPeers';
 import Icon from '@components/icon';
 import {getDefaultOptions} from '@components/sidebarLeft/tabs/autoDeleteMessages/options';
@@ -102,6 +104,11 @@ export default class ChatTopbar {
 
   public plates: TopbarPlates;
   public pinnedMessage: ChatPinnedMessageController;
+  // * Local mode (phase 3): sender-switch reminder plate + its state
+  private localSenderPlateContainer: HTMLDivElement;
+  private localSenderPlateLabel: HTMLSpanElement;
+  private localSenderPlate: {container: HTMLElement, height: number, isVisible: () => boolean};
+  private localSenderFromId = 0;
 
 
   public listenerSetter: ListenerSetter;
@@ -244,6 +251,42 @@ export default class ChatTopbar {
     // same frame as the bubbles it belongs to
 
     this.plates.mount(this.floatingPlatesWrapper);
+
+    // * Local mode (phase 3): the sender-switch reminder plate. It
+    // * lives in the floating plates wrapper and joins setFloating's
+    // * height math through the same {container, height, isVisible}
+    // * controller shape as the native plates. Clicking the plate
+    // * reopens the group member picker; the button switches back.
+    this.localSenderPlateContainer = document.createElement('div');
+    this.localSenderPlateContainer.classList.add('local-sender-plate', 'hide');
+    this.localSenderPlateLabel = document.createElement('span');
+    this.localSenderPlateLabel.classList.add('local-sender-plate-label');
+    const localSenderBackBtn = document.createElement('button');
+    localSenderBackBtn.classList.add('btn-primary', 'btn-transparent', 'local-sender-plate-back');
+    localSenderBackBtn.append(i18n('LocalMode.SwitchBack'));
+    this.localSenderPlateContainer.append(this.localSenderPlateLabel, localSenderBackBtn);
+    this.floatingPlatesWrapper.append(this.localSenderPlateContainer);
+    this.localSenderPlate = {
+      container: this.localSenderPlateContainer,
+      height: 41,
+      isVisible: () => !!this.localSenderFromId
+    };
+    attachClickEvent(localSenderBackBtn, (e) => {
+      e.stopPropagation();
+      this.managers.appMessagesManager.localModeSetSenderSwitch(this.peerId, 0)
+      .then(() => this.refreshLocalSenderPlate());
+    }, {listenerSetter: this.listenerSetter});
+    attachClickEvent(this.localSenderPlateContainer, () => {
+      // * private chats have no picker (the menu item toggles directly);
+      // * in groups the plate reopens the member list to switch again
+      if(this.peerId && !this.peerId.isUser() && this.localSenderFromId) {
+        showLocalSenderPickerPopup({
+          peerId: this.peerId,
+          managers: this.managers,
+          onPick: () => this.refreshLocalSenderPlate()
+        });
+      }
+    }, {listenerSetter: this.listenerSetter});
 
     // * construction end
 
@@ -405,6 +448,10 @@ export default class ChatTopbar {
 
   private verifyCallButton = async(type?: CallType) => {
     if(!IS_CALL_SUPPORTED || !this.peerId.isUser() || this.chat.type !== ChatType.Chat) return false;
+    // * Local mode (phase 3): calls are simulated — always offer them
+    // * for a local contact (its userFull also carries the
+    // * phone/video_calls_available flags, this is just the fast path)
+    if(isLocalMode()) return true;
     const userId = this.peerId.toUserId();
     const userFull = await this.managers.appProfileManager.getCachedFullUser(userId);
 
@@ -532,6 +579,13 @@ export default class ChatTopbar {
       text: 'VideoCall',
       onClick: this.onCallClick.bind(this, 'video'),
       verify: this.verifyCallButton.bind(this, 'video')
+    }, {
+      // * Local mode (phase 3): private chats toggle straight to the
+      // * peer; groups open the member picker (see the popup file)
+      icon: 'user',
+      text: 'LocalMode.SwitchSender',
+      onClick: () => this.onSwitchSenderClick(),
+      verify: () => this.verifySwitchSenderItem()
     }, {
       icon: 'videochat',
       text: 'PeerInfo.Action.LiveStream',
@@ -907,6 +961,53 @@ export default class ChatTopbar {
   private onCallClick(type: CallType) {
     this.chat.appImManager.callUser(this.peerId.toUserId(), type);
   }
+
+  // * Local mode (phase 3): sender switch (item 10)
+  private verifySwitchSenderItem = () => {
+    return isLocalMode() && this.chat.type === ChatType.Chat && !this.chat.threadId;
+  };
+
+  private onSwitchSenderClick = async() => {
+    if(this.peerId.isUser()) {
+      const state = await this.managers.appMessagesManager.localModeGetSenderSwitch(this.peerId)
+      .catch(() => undefined);
+      await this.managers.appMessagesManager.localModeSetSenderSwitch(
+        this.peerId,
+        state?.from_id ? 0 : this.peerId.toUserId()
+      );
+      this.refreshLocalSenderPlate();
+    } else {
+      showLocalSenderPickerPopup({
+        peerId: this.peerId,
+        managers: this.managers,
+        onPick: () => this.refreshLocalSenderPlate()
+      });
+    }
+  };
+
+  /** Local mode (phase 3): re-read the per-peer switch state and
+   * repaint the reminder plate (name + visibility + floating height). */
+  public refreshLocalSenderPlate = async() => {
+    if(!this.localSenderPlateContainer) {
+      return;
+    }
+
+    let fromId = 0;
+    if(isLocalMode() && this.peerId) {
+      const state = await this.managers.appMessagesManager.localModeGetSenderSwitch(this.peerId)
+      .catch(() => undefined);
+      fromId = state?.from_id || 0;
+    }
+
+    this.localSenderFromId = fromId;
+    this.localSenderPlateContainer.classList.toggle('hide', !fromId);
+    if(fromId) {
+      const user = this.managers.appUsersManager.getUser(fromId as UserId);
+      const name = user ? [user.first_name, user.last_name].filter(Boolean).join(' ') : '';
+      this.localSenderPlateLabel.replaceChildren(i18n('LocalMode.SpeakingAs', [name]));
+    }
+    this.setFloating();
+  };
 
   private verifyToggleFee = async(requirePayment: boolean) => {
     if(!this.chat.monoforumThreadId) return;
@@ -1324,6 +1425,9 @@ export default class ChatTopbar {
     const {peerId, threadId, monoforumThreadId} = this.chat;
     const {middleware} = options;
 
+    // * Local mode (phase 3): the sender-switch plate follows the peer
+    this.refreshLocalSenderPlate();
+
     let newAvatar: ChatTopbar['avatar'], newAvatarMiddlewareHelper: ChatTopbar['avatarMiddlewareHelper'];
     const isSaved = this.chat.type === ChatType.Saved;
     const needArrowBack = this.chat.type === ChatType.Search;
@@ -1582,6 +1686,7 @@ export default class ChatTopbar {
     if(this.chat.isPreview) return;
     const containers = [
       this.pinnedMessage,
+      this.localSenderPlate,
       ...(this.plates?.all || [])
     ].filter(Boolean);
     const TOPBAR_GAP = 8;

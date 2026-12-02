@@ -77,6 +77,7 @@ import resolveRichMessageMapAvailability from '@appManagers/utils/richMessage/re
 import reactionsEqual from '@appManagers/utils/reactions/reactionsEqual';
 import getPeerActiveUsernames from '@appManagers/utils/peers/getPeerActiveUsernames';
 import {BroadcastEvents} from '@lib/rootScope';
+import {isLocalModeId} from '@lib/localMode/localApi';
 import setBooleanFlag from '@helpers/object/setBooleanFlag';
 import getMessageThreadId from '@appManagers/utils/messages/getMessageThreadId';
 import getPinnedMessagesKey from '@appManagers/utils/messages/getPinnedMessagesKey';
@@ -3278,6 +3279,25 @@ export class AppMessagesManager extends AppManager {
 
     peerId = this.appPeersManager.getPeerMigratedTo(peerId) || peerId;
     options.peerId = peerId;
+    // * Local mode (phase 3, sender switch): while the composer speaks
+    // * as the peer / a group member, the text is rerouted through the
+    // * inject channel and lands as that author's message — the
+    // * ordinary send path (pending bubble, own message) never runs.
+    if(isLocalModeId(this.rootScope.myId)) {
+      const switched = await this.localModeGetSenderSwitch(peerId).catch(() => undefined);
+      if(switched?.from_id) {
+        if(options.clearDraft) {
+          this.appDraftsManager.clearDraft({peerId, threadId: options.threadId});
+        }
+        await this.localModeInjectPeerMessage({
+          peerId,
+          text,
+          fromId: switched.from_id as UserId,
+          entities: options.entities?.length ? this.getInputEntities(options.entities) : undefined
+        });
+        return;
+      }
+    }
     const ephemeralContext = options.forceOrdinary ?
       options.ephemeral ? {drop: true} as EphemeralSendContext : undefined :
       this.getEphemeralSendContext(
@@ -3579,6 +3599,16 @@ export class AppMessagesManager extends AppManager {
     let {peerId} = options;
     peerId = this.appPeersManager.getPeerMigratedTo(peerId) || peerId;
     options.peerId = peerId;
+    // * Local mode (phase 3, sender switch): media sent while switched
+    // * is rerouted through the inject channel as the selected author,
+    // * before any pending bubble or upload is created.
+    if(isLocalModeId(this.rootScope.myId)) {
+      const switched = await this.localModeGetSenderSwitch(peerId).catch(() => undefined);
+      if(switched?.from_id) {
+        await this.localModeInjectSwitchedMedia(options, switched.from_id as UserId);
+        return;
+      }
+    }
     const ephemeralContext = options.forceOrdinary ?
       options.ephemeral ? {drop: true} as EphemeralSendContext : undefined :
       this.getEphemeralSendContext(
@@ -4717,6 +4747,25 @@ export class AppMessagesManager extends AppManager {
     let {peerId, inputMedia} = options;
     peerId = this.appPeersManager.getPeerMigratedTo(peerId) || peerId;
     options.peerId = peerId;
+
+    // * Local mode (phase 3, sender switch): a sticker / document /
+    // * photo picked from a panel while switched lands as the selected
+    // * author, referenced by its local document/photo id.
+    if(isLocalModeId(this.rootScope.myId) &&
+      (inputMedia?._ === 'inputMediaDocument' || inputMedia?._ === 'inputMediaPhoto')) {
+      const switched = await this.localModeGetSenderSwitch(peerId).catch(() => undefined);
+      if(switched?.from_id) {
+        await this.localModeInjectPeerMessage({
+          peerId,
+          text: '',
+          fromId: switched.from_id as UserId,
+          media: inputMedia._ === 'inputMediaDocument' ?
+            {kind: 'documentRef', document_id: (inputMedia.id as InputDocument).id} :
+            {kind: 'photoRef', photo_id: (inputMedia.id as InputPhoto).id}
+        });
+        return;
+      }
+    }
 
     // * a game shared by its short name has no `Game` here to draw before the server answers - the
     // * message comes with the update, as tdesktop and Android show it; so does an inline result with no media of its
@@ -10198,12 +10247,94 @@ export class AppMessagesManager extends AppManager {
   // * here. On a real account the local branch never runs and this
   // * rejects like any unhandled method. For a group peer `fromId` must
   // * name the authoring member.
-  public localModeInjectPeerMessage(options: {peerId: PeerId, text: string, fromId?: UserId}) {
+  public localModeInjectPeerMessage(options: {
+    peerId: PeerId,
+    text: string,
+    fromId?: UserId,
+    entities?: any[],
+    media?: any
+  }) {
     return this.apiManager.invokeApi('localMode.injectPeerMessage' as any, {
       peer_id: options.peerId,
       message: options.text,
-      from_id: options.fromId
+      from_id: options.fromId,
+      entities: options.entities,
+      media: options.media
     } as any);
+  }
+
+  // * Local mode (phase 3): sender-switch state (per peer) and the
+  // * group member list for the picker popup, plus the simulated-call
+  // * record. Same wrapper pattern as localModeInjectPeerMessage.
+  public localModeGetSenderSwitch(peerId: PeerId) {
+    return this.apiManager.invokeApi('localMode.getSenderSwitch' as any, {
+      peer_id: peerId
+    } as any) as Promise<{from_id: number}>;
+  }
+
+  public localModeSetSenderSwitch(peerId: PeerId, fromId: number) {
+    return this.apiManager.invokeApi('localMode.setSenderSwitch' as any, {
+      peer_id: peerId,
+      from_id: fromId
+    } as any);
+  }
+
+  public localModeGetGroupMembers(peerId: PeerId) {
+    return this.apiManager.invokeApi('localMode.getGroupMembers' as any, {
+      peer_id: peerId
+    } as any) as Promise<MTUser[]>;
+  }
+
+  public localModeAddCallRecord(options: {peerId: PeerId, duration: number, video?: boolean}) {
+    return this.apiManager.invokeApi('localMode.addCallRecord' as any, {
+      peer_id: options.peerId,
+      duration: options.duration,
+      video: options.video
+    } as any);
+  }
+
+  /** Local mode (phase 3, sender switch): reroute a sendFile call
+   * through the inject channel so the media lands as the selected
+   * author. Raw files travel as byte descriptors (the same pattern as
+   * localMode.createContact's photo); existing documents go by id.
+   * Grouped sends lose their grouping — each file becomes its own
+   * message, like separate sends. */
+  public async localModeInjectSwitchedMedia(options: SendFileArgs, fromId: UserId) {
+    const file: any = options.file;
+    let media: any;
+    if(file instanceof File || file instanceof Blob) {
+      const bytes = await file.arrayBuffer();
+      const mime = file.type || 'application/octet-stream';
+      if(options.isVoiceMessage) {
+        media = {kind: 'voice', bytes, mime, duration: options.duration, file_name: (file as File).name};
+      } else if(options.isMedia && mime.startsWith('image/')) {
+        media = {kind: 'photo', bytes, mime};
+      } else if(options.isMedia && mime.startsWith('video/')) {
+        media = {
+          kind: 'video', bytes, mime,
+          duration: options.duration, width: options.width, height: options.height,
+          file_name: (file as File).name
+        };
+      } else {
+        media = {kind: 'file', bytes, mime, file_name: (file as File).name};
+      }
+    } else if(file?.id !== undefined) {
+      media = {kind: 'documentRef', document_id: file.id};
+    }
+
+    if(!media) {
+      return;
+    }
+
+    if(options.clearDraft) {
+      this.appDraftsManager.clearDraft({peerId: options.peerId, threadId: options.threadId});
+    }
+    await this.localModeInjectPeerMessage({
+      peerId: options.peerId,
+      text: options.caption || '',
+      fromId,
+      media
+    });
   }
 
   public readHistory({peerId, maxId = 0, threadId, monoforumThreadId, force = false}: ReadHistoryArgs) {

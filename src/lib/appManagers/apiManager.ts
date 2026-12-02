@@ -46,7 +46,7 @@ import TempAuthKeys, {StoredTempAuthKey} from '@lib/mtproto/tempAuthKeys';
  */
 import globalRootScope from '@lib/rootScope';
 import RepayRequestHandler from '@appManagers/utils/repayRequestHandler';
-import {invokeLocalApi, isLocalModeId, setLocalModeHooks} from '@lib/localMode/localApi';
+import {announceLocalConnected, invokeLocalApi, isLocalModeId, setLocalModeHooks} from '@lib/localMode/localApi';
 
 const PREMIUM_FILE_NETWORKERS_COUNT = 6;
 const REGULAR_FILE_NETWORKERS_COUNT = 3;
@@ -714,8 +714,16 @@ export class ApiManager extends ApiManagerMethods {
       // * delegated call, so the hooks are always set when a handler runs.
       setLocalModeHooks({
         processLocalUpdate: (update) => this.apiUpdatesManager.processLocalUpdate(update),
-        reloadConversation: (peerId) => this.appMessagesManager.reloadConversation(peerId)
+        reloadConversation: (peerId) => this.appMessagesManager.reloadConversation(peerId),
+        // * Phase 3: the local layer announces the connection state
+        // * through the same rootScope event real networkers use, so the
+        // * "waiting for network" banner and every other consumer of
+        // * rootScope.connectionStatus see a connected client (the local
+        // * layer is a leaf module and cannot dispatch on rootScope
+        // * itself; announceLocalConnected fires once per session).
+        dispatchConnectionStatus: (status) => this.rootScope.dispatchEvent('connection_status_change', status)
       });
+      announceLocalConnected();
       return invokeLocalApi(method, params, options);
     }
 

@@ -1293,14 +1293,18 @@ export class AppUsersManager extends AppManager {
     lastName?: string,
     phone?: string,
     premium?: boolean,
-    photo?: {bytes: ArrayBuffer, mime: string}
+    photo?: {bytes: ArrayBuffer, mime: string},
+    /** phase 3: when set, the call upserts this exact contact record
+     * (the assistant's edit-prefill path), even without a phone */
+    userId?: UserId
   }) {
     return this.apiManager.invokeApi('localMode.createContact' as any, {
       first_name: options.firstName,
       last_name: options.lastName,
       phone: options.phone,
       premium: options.premium,
-      photo: options.photo
+      photo: options.photo,
+      user_id: options.userId
     } as any).then((user: MTUser) => {
       this.saveApiUser(user);
       this.onContactUpdated(user.id, true);
@@ -1340,6 +1344,77 @@ export class AppUsersManager extends AppManager {
       }
       return fileId;
     });
+  }
+
+  /** Phase 3: set a dataset user's presence (online / offline /
+   * recently) from the assistant. The stored user object is refreshed
+   * through saveApiUser, so subtitles and profile pages re-render. */
+  public localModeSetUserStatus(userId: UserId, statusKind: 'online' | 'offline' | 'recently') {
+    return this.apiManager.invokeApi('localMode.setUserStatus' as any, {
+      user_id: userId,
+      status_kind: statusKind
+    } as any).then((user: MTUser) => {
+      this.saveApiUser(user);
+      return user;
+    });
+  }
+
+  /** Phase 3: set (or clear, without a document id) a dataset user's
+   * emoji_status; the icon renders next to the name through the native
+   * title pipeline once the document resolves locally. */
+  public localModeSetEmojiStatus(userId: UserId, documentId?: number) {
+    return this.apiManager.invokeApi('localMode.setEmojiStatus' as any, {
+      user_id: userId,
+      document_id: documentId
+    } as any).then((user: MTUser) => {
+      this.saveApiUser(user);
+      return user;
+    });
+  }
+
+  /** Phase 3: the Bot token used by the assistant's pack import lives
+   * in the local dataset (IndexedDB), never in code or storage outside
+   * the local layer. */
+  public localModeSetBotToken(token: string) {
+    return this.apiManager.invokeApi('localMode.setBotToken' as any, {
+      token
+    } as any);
+  }
+
+  public localModeGetBotToken() {
+    return this.apiManager.invokeApi('localMode.getBotToken' as any, {} as any) as Promise<{token: string}>;
+  }
+
+  /** Phase 3: register a downloaded pack (Bot API bytes) in the local
+   * sticker/emoji registries — kind 'stickers' lands in the sticker
+   * panel, kind 'emoji' in status icons + custom emoji. */
+  public localModeImportPack(options: {
+    name: string,
+    title: string,
+    kind: 'stickers' | 'emoji',
+    items: {bytes: ArrayBuffer, mime: string, alt?: string, width?: number, height?: number}[]
+  }) {
+    return this.apiManager.invokeApi('localMode.importPack' as any, {
+      name: options.name,
+      title: options.title,
+      kind: options.kind,
+      items: options.items
+    } as any) as Promise<{count: number, title: string}>;
+  }
+
+  /** Phase 3: every locally registered custom-emoji document (built-in
+   * + imported), for the assistant's icon picker. */
+  public localModeListEmojiIcons() {
+    return this.apiManager.invokeApi('localMode.listEmojiIcons' as any, {} as any) as
+      Promise<{document_id: number, alt: string}[]>;
+  }
+
+  /** Phase 3: post a minimal story (one photo) for the self account;
+   * it is viewable through the native stories pipeline on profiles. */
+  public localModePostStory(photo: {bytes: ArrayBuffer, mime: string}) {
+    return this.apiManager.invokeApi('localMode.postStory' as any, {
+      photo
+    } as any);
   }
 
   /**

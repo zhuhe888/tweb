@@ -9,18 +9,29 @@
  * localMode.* manager wrappers (appUsersManager / appMessagesManager),
  * never through a raw invokeApi.
  *
- * Three sections:
- * 1. New contact, the full version the native popup cannot do: name,
- *    phone (optional), a Premium toggle and a picked avatar are applied
- *    in one localMode.createContact call; the chat with the new contact
- *    opens right away so the result is on screen, not just in a list.
- * 2. Reply as the other side: speaks into the private chat that is open
- *    behind the popup, with the peer as the author (localMode.
- *    injectPeerMessage). Group chats are not supported (the member list
- *    is not readable UI-side without messages.getFullChat) and say so.
- * 3. My profile: name, Premium toggle and avatar for self, saved through
- *    the native updateProfile path plus the localMode wrappers; the
- *    seed slot's display fields are kept in step (seed.ts).
+ * Sections:
+ * 1. New / edit contact: name, phone split into country code + number
+ *    (phase 3), a Premium toggle and a picked avatar, applied in one
+ *    localMode.createContact call. When a private chat is open behind
+ *    the popup, the form is prefilled with that contact and saving
+ *    upserts the same record (same phone, or the exact user id) — the
+ *    new name / Premium / avatar overwrite the old ones, the dialog
+ *    and its history are untouched.
+ * 2. Speak as the other side: into the chat open behind the popup.
+ *    Private chats speak as the peer; group chats pick a member first
+ *    (phase 3). Text plus photo / file / voice attachments, all through
+ *    localMode.injectPeerMessage with a media descriptor.
+ * 3. My profile: name, Premium toggle, avatar — plus (phase 3) my
+ *    presence (online / offline / recently), saved through
+ *    localMode.setUserStatus.
+ * 4. Status icons & packs (phase 3): one import box for both link
+ *    kinds — t.me/addstickers/<name> lands in the sticker panel,
+ *    t.me/addemoji/<name> becomes status icons / custom emoji. The
+ *    download runs here with the Bot token stored in the local dataset
+ *    (setting above the box); the icon grid below applies an icon to
+ *    myself or to the contact whose chat is open.
+ * 5. Post a story (phase 3, minimal): one photo, viewable on profiles
+ *    through the native stories pipeline.
  *
  * Avatar images are prepared here, not in the data layer: the picked
  * file is center-cropped to a square and re-encoded as JPEG at most
@@ -30,7 +41,7 @@
  */
 
 import PopupElement, {createPopup, PopupContext} from '@components/popups/indexTsx';
-import {createSignal, onCleanup, onMount, Show, untrack, useContext} from 'solid-js';
+import {createSignal, For, onCleanup, onMount, Show, untrack, useContext} from 'solid-js';
 import InputField from '@components/inputField';
 import {avatarNew} from '@components/avatarNew';
 import CheckboxFieldTsx from '@components/checkboxFieldTsx';
@@ -85,6 +96,37 @@ function pickAvatarImage(onPicked: (photo: PickedPhoto, previewUrl: string) => v
   input.click();
 }
 
+function pickAnyFile(accept: string, onPicked: (file: File) => void) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = accept;
+  input.addEventListener('change', () => {
+    const file = input.files?.[0];
+    if(file) {
+      onPicked(file);
+    }
+  });
+  input.click();
+}
+
+/** Split a stored phone into country code + number for the two-field
+ * form; unknown prefixes fall back to +86 with the digits as number. */
+const KNOWN_COUNTRY_CODES = ['+852', '+853', '+886', '+86', '+44', '+49', '+33', '+81', '+82', '+65', '+61', '+1', '+7'];
+
+function splitPhone(phone: string | undefined): {code: string, number: string} {
+  const raw = (phone || '').trim();
+  if(!raw) {
+    return {code: '+86', number: ''};
+  }
+  const withPlus = raw.startsWith('+') ? raw : '+' + raw.replace(/\D/g, '');
+  for(const code of KNOWN_COUNTRY_CODES) {
+    if(withPlus.startsWith(code)) {
+      return {code, number: withPlus.slice(code.length)};
+    }
+  }
+  return {code: '+86', number: withPlus.replace(/^\+/, '')};
+}
+
 export default function showLocalAssistantPopup(): void {
   function Inner() {
     const context = useContext(PopupContext);
@@ -92,7 +134,12 @@ export default function showLocalAssistantPopup(): void {
     const managers = untrack(() => context.managers);
     const listenerSetter = new ListenerSetter();
 
-    // * ---------- section 1: new contact (full version) ----------
+    // * the chat open behind the popup drives several sections; it is
+    // * resolved once on mount
+    const [openPeerId, setOpenPeerId] = createSignal<number>(NULL_PEER_ID as number);
+    const [openPeerName, setOpenPeerName] = createSignal('');
+
+    // * ---------- section 1: new / edit contact ----------
     const contactFirstName = new InputField({
       label: 'FirstName',
       name: 'local-mode-contact-first-name',
@@ -107,11 +154,19 @@ export default function showLocalAssistantPopup(): void {
       maxLength: 70
     });
 
-    const contactPhone = new InputField({
-      label: 'LocalMode.Phone',
-      name: 'local-mode-contact-phone',
-      maxLength: 32
+    const contactCountryCode = new InputField({
+      label: 'LocalMode.CountryCode',
+      name: 'local-mode-contact-country-code',
+      maxLength: 6
     });
+    contactCountryCode.container.classList.add('local-mode-phone-code');
+
+    const contactPhoneNumber = new InputField({
+      label: 'LocalMode.PhoneNumber',
+      name: 'local-mode-contact-phone-number',
+      maxLength: 24
+    });
+    contactPhoneNumber.container.classList.add('local-mode-phone-number');
 
     const contactAvatar = avatarNew({
       middleware,
@@ -122,6 +177,7 @@ export default function showLocalAssistantPopup(): void {
 
     const [contactPremium, setContactPremium] = createSignal(false);
     const [contactPhotoPreview, setContactPhotoPreview] = createSignal<string>();
+    const [editingUserId, setEditingUserId] = createSignal<number | undefined>(undefined);
     let contactPhoto: PickedPhoto | undefined;
     let createBtn!: HTMLButtonElement;
 
@@ -140,24 +196,30 @@ export default function showLocalAssistantPopup(): void {
 
       createBtn.disabled = true;
       try {
+        const number = contactPhoneNumber.value.replace(/[\s-]/g, '');
+        const codeRaw = contactCountryCode.value.trim() || '+86';
+        const code = codeRaw.startsWith('+') ? codeRaw : '+' + codeRaw.replace(/\D/g, '');
+        const phone = number ? code + number : undefined;
+
         const user = await managers.appUsersManager.localModeCreateContact({
           firstName: contactFirstName.value.trim(),
           lastName: contactLastName.value.trim() || undefined,
-          phone: contactPhone.value.trim() || undefined,
+          phone,
           premium: contactPremium(),
-          photo: contactPhoto
+          photo: contactPhoto,
+          userId: editingUserId() as UserId | undefined
         });
 
         toastNew({langPackKey: 'LocalMode.ContactCreated'});
         context.hide();
-        // * show the result: open the chat with the new contact right away
+        // * show the result: open the chat with the contact right away
         hotReloadGuard.appImManager.setPeer({peerId: user.id.toPeerId()});
       } catch(err) {
         createBtn.disabled = false;
       }
     };
 
-    // * ---------- section 2: reply as the other side ----------
+    // * ---------- section 2: speak as the other side ----------
     const replyInput = new InputField({
       label: 'LocalMode.ReplyMessage',
       name: 'local-mode-reply',
@@ -166,26 +228,62 @@ export default function showLocalAssistantPopup(): void {
 
     type ReplyTarget =
       | {kind: 'user', peerId: number, name: string}
-      | {kind: 'group'}
+      | {kind: 'group', peerId: number, name: string}
       | {kind: 'none'};
     const [replyTarget, setReplyTarget] = createSignal<ReplyTarget>({kind: 'none'});
+    const [groupMembers, setGroupMembers] = createSignal<MTUser[]>([]);
+    const [selectedMember, setSelectedMember] = createSignal<number | undefined>(undefined);
     let replyBtn!: HTMLButtonElement;
+    let replyPhotoBtn!: HTMLButtonElement;
+    let replyFileBtn!: HTMLButtonElement;
+    let replyVoiceBtn!: HTMLButtonElement;
+
+    const replyFromId = (): number | undefined => {
+      const target = replyTarget();
+      if(target.kind === 'user') {
+        return undefined; // * defaults to the peer in the data layer
+      }
+      if(target.kind === 'group') {
+        return selectedMember();
+      }
+      return undefined;
+    };
+
+    const replyReady = () => {
+      const target = replyTarget();
+      return target.kind === 'user' || (target.kind === 'group' && selectedMember() !== undefined);
+    };
 
     const onSendReply = async() => {
       const target = replyTarget();
       const text = replyInput.value.trim();
-      if(target.kind !== 'user' || !text) return;
+      if(target.kind === 'none' || !text || !replyReady()) return;
 
       replyBtn.disabled = true;
       try {
         await managers.appMessagesManager.localModeInjectPeerMessage({
           peerId: target.peerId as PeerId,
-          text
+          text,
+          fromId: replyFromId() as UserId | undefined
         });
         replyInput.value = '';
       } catch(err) {}
       replyBtn.disabled = false;
       replyInput.input.focus();
+    };
+
+    const onSendReplyMedia = async(descriptor: any) => {
+      const target = replyTarget();
+      if(target.kind === 'none' || !replyReady()) return;
+      try {
+        await managers.appMessagesManager.localModeInjectPeerMessage({
+          peerId: target.peerId as PeerId,
+          text: replyInput.value.trim(),
+          fromId: replyFromId() as UserId | undefined,
+          media: descriptor
+        });
+        replyInput.value = '';
+      } catch(err) {}
     };
 
     listenerSetter.add(replyInput.input)('keydown', (e: KeyboardEvent) => {
@@ -195,7 +293,7 @@ export default function showLocalAssistantPopup(): void {
       }
     });
 
-    // * ---------- section 3: my profile ----------
+    // * ---------- section 3: my profile + presence ----------
     const myFirstName = new InputField({
       label: 'FirstName',
       name: 'local-mode-my-first-name',
@@ -219,6 +317,7 @@ export default function showLocalAssistantPopup(): void {
 
     const [myPremium, setMyPremium] = createSignal(true);
     const [myPhotoPreview, setMyPhotoPreview] = createSignal<string>();
+    const [myPresence, setMyPresence] = createSignal<'online' | 'offline' | 'recently'>('online');
     let myPhoto: PickedPhoto | undefined;
     let myOriginal: {firstName: string, lastName: string, premium: boolean} | undefined;
     let saveBtn!: HTMLButtonElement;
@@ -274,6 +373,140 @@ export default function showLocalAssistantPopup(): void {
       saveBtn.disabled = false;
     };
 
+    const onSetPresence = async(kind: 'online' | 'offline' | 'recently') => {
+      setMyPresence(kind);
+      try {
+        await managers.appUsersManager.localModeSetUserStatus(LOCAL_SELF_USER_ID as UserId, kind);
+        toastNew({langPackKey: 'LocalMode.SavedToast'});
+      } catch(err) {}
+    };
+
+    // * ---------- section 4: status icons & pack import ----------
+    const botTokenField = new InputField({
+      label: 'LocalMode.BotToken',
+      name: 'local-mode-bot-token',
+      maxLength: 128
+    });
+
+    const packLinkField = new InputField({
+      label: 'LocalMode.PackLink',
+      name: 'local-mode-pack-link',
+      maxLength: 256
+    });
+
+    const [icons, setIcons] = createSignal<{document_id: number, alt: string}[]>([]);
+    const [iconTarget, setIconTarget] = createSignal<'self' | 'peer'>('self');
+    const [currentIcon, setCurrentIcon] = createSignal<number | undefined>(undefined);
+    let tokenSaveBtn!: HTMLButtonElement;
+    let packImportBtn!: HTMLButtonElement;
+
+    const refreshIcons = async() => {
+      const list = await managers.appUsersManager.localModeListEmojiIcons().catch(() => []);
+      if(middleware()) {
+        setIcons(list || []);
+      }
+    };
+
+    const onSaveToken = async() => {
+      tokenSaveBtn.disabled = true;
+      try {
+        await managers.appUsersManager.localModeSetBotToken(botTokenField.value.trim());
+        toastNew({langPackKey: 'LocalMode.SavedToast'});
+      } catch(err) {}
+      tokenSaveBtn.disabled = false;
+    };
+
+    const onImportPack = async() => {
+      const link = packLinkField.value.trim();
+      const match = link.match(/(addstickers|addemoji)\/([A-Za-z0-9_]+)/);
+      if(!match) {
+        packLinkField.setError();
+        return;
+      }
+      const token = botTokenField.value.trim();
+      if(!token) {
+        toastNew({langPackKey: 'LocalMode.NeedBotToken'});
+        return;
+      }
+
+      packImportBtn.disabled = true;
+      try {
+        const kind = match[1] === 'addemoji' ? 'emoji' as const : 'stickers' as const;
+        const name = match[2];
+        const api = async(method: string, body: any) => {
+          const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(body)
+          });
+          const json = await res.json();
+          if(!json.ok) {
+            throw new Error(json.description || method);
+          }
+          return json.result;
+        };
+
+        const set = await api('getStickerSet', {name});
+        const items: {bytes: ArrayBuffer, mime: string, alt?: string, width?: number, height?: number}[] = [];
+        for(const sticker of set.stickers || []) {
+          const file = await api('getFile', {file_id: sticker.file_id});
+          const fileRes = await fetch(`https://api.telegram.org/file/bot${token}/${file.file_path}`);
+          if(!fileRes.ok) {
+            throw new Error('getFile download failed');
+          }
+          const bytes = await fileRes.arrayBuffer();
+          const ext = (file.file_path || '').split('.').pop()?.toLowerCase();
+          const mime = ext === 'tgs' ? 'application/x-tgsticker' :
+            ext === 'webm' ? 'video/webm' :
+            ext === 'mp4' ? 'video/mp4' :
+            ext === 'png' ? 'image/png' : 'image/webp';
+          items.push({bytes, mime, alt: sticker.emoji, width: sticker.width, height: sticker.height});
+        }
+
+        await managers.appUsersManager.localModeImportPack({
+          name,
+          title: set.title || name,
+          kind,
+          items
+        });
+        packLinkField.value = '';
+        toastNew({langPackKey: 'LocalMode.PackImported'});
+        await refreshIcons();
+      } catch(err) {
+        toastNew({text: String((err as Error)?.message || err)});
+      }
+      packImportBtn.disabled = false;
+    };
+
+    const onPickIcon = async(documentId: number | undefined) => {
+      const targetUserId = iconTarget() === 'peer' && openPeerId() > 0 ?
+        openPeerId() : LOCAL_SELF_USER_ID;
+      try {
+        await managers.appUsersManager.localModeSetEmojiStatus(targetUserId as UserId, documentId);
+        if(targetUserId === LOCAL_SELF_USER_ID) {
+          setCurrentIcon(documentId);
+        }
+        toastNew({langPackKey: 'LocalMode.SavedToast'});
+      } catch(err) {}
+    };
+
+    // * ---------- section 5: post a story ----------
+    let storyBtn!: HTMLButtonElement;
+    const onPostStory = () => {
+      pickAnyFile('image/*', async(file) => {
+        storyBtn.disabled = true;
+        try {
+          const bytes = await file.arrayBuffer();
+          await managers.appUsersManager.localModePostStory({
+            bytes,
+            mime: file.type || 'image/jpeg'
+          });
+          toastNew({langPackKey: 'LocalMode.StoryPosted'});
+        } catch(err) {}
+        storyBtn.disabled = false;
+      });
+    };
+
     onCleanup(() => {
       listenerSetter.removeAll();
     });
@@ -282,22 +515,84 @@ export default function showLocalAssistantPopup(): void {
       attachClickEvent(createBtn, onCreateContact, {listenerSetter});
       attachClickEvent(replyBtn, onSendReply, {listenerSetter});
       attachClickEvent(saveBtn, onSaveProfile, {listenerSetter});
+      attachClickEvent(tokenSaveBtn, onSaveToken, {listenerSetter});
+      attachClickEvent(packImportBtn, onImportPack, {listenerSetter});
+      attachClickEvent(storyBtn, onPostStory, {listenerSetter});
 
-      // * the reply target is the chat open behind the popup, read once
-      // * when the assistant opens
-      const openPeerId = hotReloadGuard.appImManager.chat?.peerId;
-      if(openPeerId !== undefined && openPeerId !== NULL_PEER_ID && +openPeerId !== LOCAL_SELF_USER_ID) {
-        if(+openPeerId > 0) {
-          managers.appUsersManager.getUser(+openPeerId as UserId).then((user) => {
-            if(!middleware() || !user) return;
-            setReplyTarget({
-              kind: 'user',
-              peerId: +openPeerId,
-              name: [user.first_name, user.last_name].filter(Boolean).join(' ')
+      attachClickEvent(replyPhotoBtn, () => {
+        pickAnyFile('image/*', async(file) => {
+          const bytes = await file.arrayBuffer();
+          let width: number | undefined, height: number | undefined;
+          try {
+            const bitmap = await createImageBitmap(file);
+            width = bitmap.width;
+            height = bitmap.height;
+          } catch(err) {}
+          onSendReplyMedia({kind: 'photo', bytes, mime: file.type || 'image/jpeg', width, height});
+        });
+      }, {listenerSetter});
+      attachClickEvent(replyFileBtn, () => {
+        pickAnyFile('*/*', async(file) => {
+          const bytes = await file.arrayBuffer();
+          onSendReplyMedia({kind: 'file', bytes, mime: file.type || 'application/octet-stream', file_name: file.name});
+        });
+      }, {listenerSetter});
+      attachClickEvent(replyVoiceBtn, () => {
+        pickAnyFile('audio/*', async(file) => {
+          const bytes = await file.arrayBuffer();
+          let duration = 0;
+          try {
+            const url = URL.createObjectURL(file);
+            duration = await new Promise<number>((resolve) => {
+              const audio = new Audio();
+              audio.preload = 'metadata';
+              audio.onloadedmetadata = () => resolve(Math.round(audio.duration) || 0);
+              audio.onerror = () => resolve(0);
+              audio.src = url;
             });
+            URL.revokeObjectURL(url);
+          } catch(err) {}
+          onSendReplyMedia({kind: 'voice', bytes, mime: file.type || 'audio/ogg', duration, file_name: file.name});
+        });
+      }, {listenerSetter});
+
+      // * resolve the chat open behind the popup once: it pre-fills the
+      // * contact form (edit), targets section 2 and the icon picker
+      const peerIdRaw = hotReloadGuard.appImManager.chat?.peerId;
+      if(peerIdRaw !== undefined && peerIdRaw !== NULL_PEER_ID && +peerIdRaw !== LOCAL_SELF_USER_ID) {
+        setOpenPeerId(+peerIdRaw);
+        if(+peerIdRaw > 0) {
+          managers.appUsersManager.getUser(+peerIdRaw as UserId).then((user) => {
+            if(!middleware() || !user) return;
+            const name = [user.first_name, user.last_name].filter(Boolean).join(' ');
+            setOpenPeerName(name);
+            setReplyTarget({kind: 'user', peerId: +peerIdRaw, name});
+
+            // * prefill section 1 as an edit of this contact
+            setEditingUserId(+user.id);
+            contactFirstName.value = user.first_name || '';
+            contactLastName.value = user.last_name || '';
+            const split = splitPhone(user.phone);
+            contactCountryCode.value = split.code;
+            contactPhoneNumber.value = split.number;
+            setContactPremium(!!user.pFlags.premium);
+            contactAvatar.render({peerTitle: name});
           }, () => {});
         } else {
-          setReplyTarget({kind: 'group'});
+          const chatId = -+peerIdRaw;
+          Promise.resolve(managers.appChatsManager.getChat(chatId as ChatId)).then((chat: any) => {
+            if(!middleware() || !chat) return;
+            setOpenPeerName(chat.title || '');
+            setReplyTarget({kind: 'group', peerId: +peerIdRaw, name: chat.title || ''});
+          }, () => {});
+          managers.appMessagesManager.localModeGetGroupMembers(+peerIdRaw as PeerId).then((users) => {
+            if(!middleware() || !users) return;
+            const others = users.filter((user) => +user.id !== LOCAL_SELF_USER_ID);
+            setGroupMembers(others);
+            if(others.length) {
+              setSelectedMember(+others[0].id);
+            }
+          }, () => {});
         }
       }
 
@@ -306,12 +601,24 @@ export default function showLocalAssistantPopup(): void {
         myFirstName.value = user.first_name || '';
         myLastName.value = user.last_name || '';
         setMyPremium(!!user.pFlags.premium);
+        setCurrentIcon((user as any).emoji_status?.document_id);
+        const statusKind = (user.status as any)?._;
+        setMyPresence(statusKind === 'userStatusOffline' ? 'offline' :
+          statusKind === 'userStatusRecently' ? 'recently' : 'online');
         myOriginal = {
           firstName: user.first_name || '',
           lastName: user.last_name || '',
           premium: !!user.pFlags.premium
         };
       }, () => {});
+
+      managers.appUsersManager.localModeGetBotToken().then((result) => {
+        if(!middleware() || !result?.token) return;
+        botTokenField.value = result.token;
+      }, () => {});
+
+      contactCountryCode.value = '+86';
+      refreshIcons();
     });
 
     return (
@@ -340,7 +647,10 @@ export default function showLocalAssistantPopup(): void {
           {contactFirstName.container}
           {contactLastName.container}
         </div>
-        {contactPhone.container}
+        <div class="local-mode-phone-row">
+          {contactCountryCode.container}
+          {contactPhoneNumber.container}
+        </div>
         {/* the toggle control itself is pointer-events: none by design
             (.checkbox-field-toggle in _checkbox.scss) — it only ever
             receives clicks through a native Row, which renders as a
@@ -357,21 +667,37 @@ export default function showLocalAssistantPopup(): void {
         <button ref={createBtn} class="btn-primary btn-color-primary local-mode-action">{i18n('Add')}</button>
 
         <div class="local-mode-section-title">{i18n('LocalMode.ReplyAsPeer')}</div>
-        <Show when={replyTarget().kind === 'user'}>
-          <div class="local-mode-reply-target">{(replyTarget() as {name: string}).name}</div>
+        <Show when={replyTarget().kind !== 'none'}>
+          <div class="local-mode-reply-target">{openPeerName()}</div>
         </Show>
         <Show when={replyTarget().kind === 'group'}>
-          <div class="local-mode-hint">{i18n('LocalMode.GroupReplyUnsupported')}</div>
+          <div class="local-mode-member-row">
+            <For each={groupMembers()}>
+              {(user) => (
+                <button
+                  class={`btn-primary ${selectedMember() === +user.id ? 'btn-color-primary' : 'btn-transparent'} local-mode-member-chip`}
+                  onClick={() => setSelectedMember(+user.id)}
+                >
+                  {[user.first_name, user.last_name].filter(Boolean).join(' ')}
+                </button>
+              )}
+            </For>
+          </div>
         </Show>
         <Show when={replyTarget().kind === 'none'}>
           <div class="local-mode-hint">{i18n('LocalMode.NoChatOpen')}</div>
         </Show>
         {replyInput.container}
-        <button
-          ref={replyBtn}
-          class="btn-primary btn-color-primary local-mode-action"
-          disabled={replyTarget().kind !== 'user'}
-        >{i18n('LocalMode.ReplySend')}</button>
+        <div class="local-mode-reply-actions">
+          <button
+            ref={replyBtn}
+            class="btn-primary btn-color-primary local-mode-action"
+            disabled={replyTarget().kind === 'none'}
+          >{i18n('LocalMode.ReplySend')}</button>
+          <button ref={replyPhotoBtn} class="btn-primary btn-transparent local-mode-attach" disabled={replyTarget().kind === 'none'}>{i18n('LocalMode.AttachPhoto')}</button>
+          <button ref={replyFileBtn} class="btn-primary btn-transparent local-mode-attach" disabled={replyTarget().kind === 'none'}>{i18n('LocalMode.AttachFile')}</button>
+          <button ref={replyVoiceBtn} class="btn-primary btn-transparent local-mode-attach" disabled={replyTarget().kind === 'none'}>{i18n('LocalMode.AttachVoice')}</button>
+        </div>
 
         <div class="local-mode-section-title">{i18n('Profile')}</div>
         <div class="name-fields">
@@ -399,6 +725,58 @@ export default function showLocalAssistantPopup(): void {
           <RowTsx.Title>{i18n('LocalMode.Premium')}</RowTsx.Title>
         </RowTsx>
         <button ref={saveBtn} class="btn-primary btn-color-primary local-mode-action">{i18n('Save')}</button>
+        <div class="local-mode-sub-title">{i18n('LocalMode.Presence')}</div>
+        <div class="local-mode-presence-row">
+          <button
+            class={`btn-primary ${myPresence() === 'online' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`}
+            onClick={() => onSetPresence('online')}
+          >{i18n('LocalMode.PresenceOnline')}</button>
+          <button
+            class={`btn-primary ${myPresence() === 'offline' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`}
+            onClick={() => onSetPresence('offline')}
+          >{i18n('LocalMode.PresenceOffline')}</button>
+          <button
+            class={`btn-primary ${myPresence() === 'recently' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`}
+            onClick={() => onSetPresence('recently')}
+          >{i18n('LocalMode.PresenceRecently')}</button>
+        </div>
+
+        <div class="local-mode-section-title">{i18n('LocalMode.StatusIcon')}</div>
+        {botTokenField.container}
+        <div class="local-mode-hint">{i18n('LocalMode.BotTokenHint')}</div>
+        <button ref={tokenSaveBtn} class="btn-primary btn-transparent local-mode-action">{i18n('Save')}</button>
+        {packLinkField.container}
+        <button ref={packImportBtn} class="btn-primary btn-color-primary local-mode-action">{i18n('LocalMode.PackImport')}</button>
+        <div class="local-mode-icon-target-row">
+          <button
+            class={`btn-primary ${iconTarget() === 'self' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`}
+            onClick={() => setIconTarget('self')}
+          >{i18n('LocalMode.Myself')}</button>
+          <button
+            class={`btn-primary ${iconTarget() === 'peer' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`}
+            disabled={openPeerId() <= 0}
+            onClick={() => setIconTarget('peer')}
+          >{openPeerName() || i18n('LocalMode.ReplyAsPeer')}</button>
+        </div>
+        <div class="local-mode-icon-grid">
+          <button class="local-mode-icon-cell local-mode-icon-clear" onClick={() => onPickIcon(undefined)}>
+            {i18n('LocalMode.ClearIcon')}
+          </button>
+          <For each={icons()}>
+            {(icon) => (
+              <button
+                class={`local-mode-icon-cell ${currentIcon() === icon.document_id && iconTarget() === 'self' ? 'is-current' : ''}`}
+                title={icon.alt}
+                onClick={() => onPickIcon(icon.document_id)}
+              >
+                {icon.alt}
+              </button>
+            )}
+          </For>
+        </div>
+
+        <div class="local-mode-section-title">{i18n('LocalMode.PostStory')}</div>
+        <button ref={storyBtn} class="btn-primary btn-color-primary local-mode-action">{i18n('LocalMode.PostStory')}</button>
       </>
     );
   }

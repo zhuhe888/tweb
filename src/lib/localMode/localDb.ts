@@ -13,7 +13,8 @@
  * config types and upgrade/reload machinery, which the local dataset must
  * stay independent from.
  *
- * Stores (DB version 2; version 1 had only the first four):
+ * Stores (DB version 3; version 1 had only the first four, version 2
+ * added files/meta as documented in the phase-2 reports):
  * - users:    TL User objects, keyPath 'id'
  * - chats:    TL Chat objects, keyPath 'id'
  * - dialogs:  local dialog records {peerId, topMessageId, unreadCount, date,
@@ -31,6 +32,13 @@
  * - files:    local file bodies {id, mime, bytes: ArrayBuffer, size, mtime},
  *             keyPath 'id' — avatar originals served by the upload.getFile
  *             handler (design doc §4, scheme A)
+ * - stories:  phase 3 — local story items {key: `${peerId}:${id}`, peerId,
+ *             id, item}, keyPath 'key', index 'byPeer' on 'peerId'. The
+ *             item is a TL StoryItem built by the local layer; the profile
+ *             stories path (stories.getPeerStories) serves them back.
+ *             DB version 3 adds only this store; the upgrade branch below
+ *             creates any missing store, so v1/v2 profiles keep every
+ *             existing record untouched.
  *
  * Open hardening (phase-2A fix): the open request carries an onblocked
  * logger and a hard timeout, and every connection we hand out closes
@@ -65,7 +73,7 @@ function dbBlockedError() {
 }
 
 const DB_NAME = 'tweb-local-mode';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 export const LOCAL_STORES = {
   users: 'users',
@@ -73,7 +81,8 @@ export const LOCAL_STORES = {
   dialogs: 'dialogs',
   messages: 'messages',
   meta: 'meta',
-  files: 'files'
+  files: 'files',
+  stories: 'stories'
 } as const;
 
 export type LocalStoreName = typeof LOCAL_STORES[keyof typeof LOCAL_STORES];
@@ -92,7 +101,9 @@ export type LocalMessageRecord = {
   peerId: number,
   id: number,
   randomId?: string,
-  message: any
+  message: any,
+  /** phase 3: this account's own quick reactions (Reaction objects), replaced wholesale by messages.sendReaction */
+  ownReactions?: any[]
 };
 
 export type LocalFileRecord = {
@@ -101,6 +112,16 @@ export type LocalFileRecord = {
   bytes: ArrayBuffer,
   size: number,
   mtime: number
+};
+
+/** Phase 3: one local story. `item` is the TL StoryItem.storyItem the
+ * stories handlers hand back; the media inside it references the files
+ * store like any other local photo. */
+export type LocalStoryRecord = {
+  key: string,
+  peerId: number,
+  id: number,
+  item: any
 };
 
 /** The single counters record in the meta store. pts starts at 1 so it
@@ -113,7 +134,7 @@ export type LocalCountersRecord = {
   fileSeq: number,
   /** fix3: account-wide message id sequence (see localApi.ts
    * nextMessageId). Absent on profiles created before fix3; localApi
-    * seeds it once from the highest stored message id. */
+   * seeds it once from the highest stored message id. */
   msgSeq?: number,
   pts: number
 };
@@ -184,6 +205,10 @@ function openDb(): Promise<IDBDatabase> {
       }
       if(!db.objectStoreNames.contains(LOCAL_STORES.files)) {
         db.createObjectStore(LOCAL_STORES.files, {keyPath: 'id'});
+      }
+      if(!db.objectStoreNames.contains(LOCAL_STORES.stories)) {
+        const storiesStore = db.createObjectStore(LOCAL_STORES.stories, {keyPath: 'key'});
+        storiesStore.createIndex('byPeer', 'peerId', {unique: false});
       }
     };
 
@@ -276,6 +301,17 @@ export const LocalDb = {
       const index = store.index('byPeer');
       return runRequest<LocalMessageRecord[]>(index.getAll(IDBKeyRange.only(peerId)) as IDBRequest<LocalMessageRecord[]>);
     });
+  },
+
+  getStoriesByPeer(peerId: number): Promise<LocalStoryRecord[]> {
+    return withStore(LOCAL_STORES.stories, 'readonly', (store) => {
+      const index = store.index('byPeer');
+      return runRequest<LocalStoryRecord[]>(index.getAll(IDBKeyRange.only(peerId)) as IDBRequest<LocalStoryRecord[]>);
+    });
+  },
+
+  storyKey(peerId: number, storyId: number): string {
+    return `${peerId}:${storyId}`;
   },
 
   messageKey(peerId: number, messageId: number): string {

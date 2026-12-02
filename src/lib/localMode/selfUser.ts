@@ -33,6 +33,29 @@ function farFutureOnlineStatus(): User.user['status'] {
   };
 }
 
+export type LocalUserStatusKind = 'online' | 'offline' | 'recently';
+
+/** Phase 3: the three presence states the local assistant can put on a
+ * contact. 'offline' carries a was_online a minute in the past so the
+ * subtitle reads "last seen recently"-style times honestly; 'recently'
+ * is Telegram's own coarse bucket (userStatusRecently), which is what
+ * the client renders for "was online recently". */
+export function buildUserStatus(kind: LocalUserStatusKind): User.user['status'] {
+  switch(kind) {
+    case 'online':
+      return farFutureOnlineStatus();
+    case 'offline':
+      return {
+        _: 'userStatusOffline',
+        was_online: tsNow(true) - 3600
+      };
+    case 'recently':
+      return {
+        _: 'userStatusRecently'
+      };
+  }
+}
+
 export function buildSelfUser(): User.user {
   return {
     _: 'user',
@@ -49,7 +72,14 @@ export function buildSelfUser(): User.user {
 export function buildUserFull(user: User.user): UserFull.userFull {
   return {
     _: 'userFull',
-    pFlags: {},
+    // * phase 3: local users are always reachable by (simulated) call —
+    // * these two flags are what the topbar's Call / Video Call menu
+    // * items verify against (verifyCallButton), so setting them here is
+    // * what makes the native call entries appear for local contacts.
+    pFlags: {
+      phone_calls_available: true,
+      video_calls_available: true
+    },
     id: user.id,
     settings: {
       _: 'peerSettings',
@@ -78,7 +108,9 @@ export type LocalUserOptions = {
   lastName?: string,
   phone?: string,
   premium?: boolean,
-  photoFileId?: number
+  photoFileId?: number,
+  statusKind?: LocalUserStatusKind,
+  emojiStatusDocumentId?: number
 };
 
 /** A user-created local contact. `photoFileId` points into the localDb
@@ -90,7 +122,7 @@ export function buildLocalUser(options: LocalUserOptions): User.user {
     pFlags: options.premium ? {premium: true} : {},
     id: options.id,
     first_name: options.firstName,
-    status: farFutureOnlineStatus()
+    status: buildUserStatus(options.statusKind || 'online')
   };
 
   if(options.lastName) {
@@ -107,6 +139,13 @@ export function buildLocalUser(options: LocalUserOptions): User.user {
       pFlags: {},
       photo_id: options.photoFileId,
       dc_id: 2
+    };
+  }
+
+  if(options.emojiStatusDocumentId !== undefined) {
+    user.emoji_status = {
+      _: 'emojiStatus',
+      document_id: options.emojiStatusDocumentId
     };
   }
 
@@ -141,5 +180,50 @@ export function buildLocalChat(options: LocalChatOptions): Chat.chat {
     participants_count: options.participantsCount,
     date: tsNow(true),
     version: 1
+  };
+}
+
+export type LocalChannelOptions = {
+  id: number,
+  title: string,
+  megagroup: boolean,
+  about?: string,
+  photoFileId?: number
+};
+
+/** Phase 3: a user-created local channel — a broadcast channel, or a
+ * supergroup when `megagroup` is set (channels.createChannel's two
+ * shapes). Field basis: Chat.channel in layer.d.ts — non-optional are
+ * `_`, `pFlags`, `id`, `title`, `photo`, `date`, `access_hash` is
+ * optional in the type but the channel input builders read it, so it is
+ * always present (0 — the local layer never checks it). `creator` marks
+ * the local user as owner, which is what unlocks posting in a broadcast
+ * channel and admin actions in a supergroup in the native UI. */
+export function buildLocalChannel(options: LocalChannelOptions): Chat.channel {
+  const pFlags: Chat.channel['pFlags'] = {
+    creator: true
+  };
+  if(options.megagroup) {
+    pFlags.megagroup = true;
+  } else {
+    pFlags.broadcast = true;
+  }
+
+  return {
+    _: 'channel',
+    pFlags,
+    id: options.id,
+    title: options.title,
+    photo: options.photoFileId !== undefined ? {
+      _: 'chatPhoto',
+      pFlags: {},
+      photo_id: options.photoFileId,
+      dc_id: 2
+    } : {
+      _: 'chatPhotoEmpty'
+    },
+    date: tsNow(true),
+    access_hash: 0 as any,
+    participants_count: 1
   };
 }

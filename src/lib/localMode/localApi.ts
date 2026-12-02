@@ -65,19 +65,62 @@
  * - The native Settings -> Edit Profile save path works: account.
  *   updateProfile / updateUsername / checkUsername update the stored
  *   self object (the bio is kept in the meta store, see getFullUser).
-  *
-   * Phase 2B fix3 (group history after reload):
-    * - Message ids are ACCOUNT-WIDE unique (one counter in the meta store,
-*   nextMessageId), NOT per-peer. The client keeps every legacy server id
+ *
+ * Phase 2B fix3 (group history after reload):
+ * - Message ids are ACCOUNT-WIDE unique (one counter in the meta store,
+ *   nextMessageId), NOT per-peer. The client keeps every legacy server id
  *   (mid < 2^32) in ONE global history storage keyed by mid alone
  *   (isGlobalHistoryMessageId + setMessageToStorage's global mirror, and
-  *   getMessageFromStorage redirects history reads there), because real
+ *   getMessageFromStorage redirects history reads there), because real
  *   Telegram server ids for private chats and basic groups are unique
  *   account-wide. Per-peer ids (both peers starting at 1) made two
  *   different messages share mid 1 and mid 2: whichever peer's history
  *   was saved last won the global slot, so the other peer's bubbles
  *   showed the wrong message (or nothing) after a reload, and dialog
  *   previews crossed the same way. See PHASE2B-FIX3-REPORT.md.
+ *
+ * Phase 3 additions (see PHASE3-REPORT.md for the per-item account):
+ * - Media: upload.saveFilePart / saveBigFilePart assemble parts in
+ *   memory; messages.sendMedia / sendMultiMedia turn them into local
+ *   Photo / Document objects whose ids ARE files-store ids, and
+ *   upload.getFile serves inputPhotoFileLocation /
+ *   inputDocumentFileLocation from the same store — one id space for
+ *   every local file (avatars already used it). The peer side can send
+ *   media too (localMode.injectPeerMessage with a media descriptor).
+ * - Channels: channels.createChannel (broadcast + megagroup),
+ *   inviteToChannel, getFullChannel, getParticipants; member lists live
+ *   in the meta store.
+ * - Search: messages.search / searchGlobal over the dataset.
+ * - Reactions: messages.getAvailableReactions (icons = the built-in
+ *   emoji documents) and messages.sendReaction persisted on the message
+ *   record (ownReactions) and answered with updateMessageReactions.
+ * - Wallpapers: account.getWallPapers / getWallPaper serve built-in
+ *   solid/gradient wallpapers (no document needed); messages.
+ *   setChatWallPaper persists the choice per peer in the meta store and
+ *   the full-object handlers (users.getFullUser, messages.getFullChat,
+ *   channels.getFullChannel) surface it as chat_wallpaper.
+ * - Stickers: one bundled pack built from the same built-in assets
+ *   (messages.getAllStickers / getStickerSet); sending a sticker is
+ *   sendMedia with inputMediaDocument, resolved through the document
+ *   registry every locally built document is recorded in.
+ * - Emoji status: messages.getCustomEmojiDocuments serves registered
+ *   documents (built-ins seeded from builtinEmoji.ts, packs imported
+ *   through localMode.importEmojiPack after the assistant fetches them
+ *   with the user's own Bot token); localMode.setEmojiStatus points a
+ *   user's emoji_status at one.
+ * - Presence: localMode.setUserStatus writes user.status (online /
+ *   offline / recently) — subtitles and the dialog list read it natively.
+ * - Sender switch: localMode.setSenderSwitch / getSenderSwitch keep a
+ *   per-peer flag in the meta store; appMessagesManager.sendText checks
+ *   it and reroutes through the inject channel (see its patch).
+ * - Calls: localMode.addCallRecord writes a messageActionPhoneCall
+ *   service message; the call UI itself is a local popup (the native
+ *   VoIP stack is never engaged).
+ * - Stories (minimal): localMode.postStory stores a photo story;
+ *   stories.getPeerStories / getStoriesByID / getAllStories serve it.
+ * - Contact upsert: re-creating a contact with an existing phone now
+ *   OVERWRITES name / premium / avatar on the stored user (phase 3
+ *   spec item 8) instead of returning it untouched.
  */
 
 import type {Chat, Config, LangPackLanguage, Update, User} from '@layer';
@@ -109,9 +152,14 @@ import {
   LocalContactIdsRecord,
   LocalCountersRecord,
   LocalDialogRecord,
-  LocalMessageRecord
+  LocalMessageRecord,
+  LocalStoryRecord
 } from '@lib/localMode/localDb';
-import {buildLocalChat, buildLocalUser, buildSelfUser, buildUserFull} from '@lib/localMode/selfUser';
+import {buildLocalChannel, buildLocalChat, buildLocalUser, buildSelfUser, buildUserFull, buildUserStatus, LocalUserStatusKind} from '@lib/localMode/selfUser';
+import {BUILTIN_EMOJI_ASSETS} from '@lib/localMode/builtinEmoji';
+import {BUILTIN_STICKER_SET} from '@lib/localMode/builtinStickers';
+import {SEED_PACKS} from '@lib/localMode/seedPacks';
+import {ConnectionStatus} from '@lib/mtproto/connectionStatus';
 
 const log = logger('LOCAL-API');
 
@@ -124,7 +172,10 @@ export function isLocalModeId(id: number | string | undefined | null): boolean {
 
 export type LocalModeHooks = {
   processLocalUpdate: (update: Update) => void,
-  reloadConversation: (peerId: number) => Promise<any> | void
+  reloadConversation: (peerId: number) => Promise<any> | void,
+  /** phase 3: dispatch a 'connection_status_change' payload on rootScope
+   * (see announceLocalConnected) */
+  dispatchConnectionStatus?: (status: any) => void
 };
 
 let localHooks: LocalModeHooks | undefined;
@@ -241,12 +292,22 @@ function persistContactIds() {
 
 let selfSeededPromise: Promise<void> | undefined;
 
-/** Make sure the self user exists in the dataset (idempotent). */
+/** Make sure the self user exists in the dataset (idempotent).
+ * Phase 3 reconciliation: an existing record is kept (name / photo /
+ * premium are user state), but the structural `pFlags.self` marker is
+ * restored if a pre-phase-2 record somehow lacks it — several native
+ * paths (the account menu, premium propagation) key off it, and its
+ * absence is never a deliberate user choice, unlike the premium flag,
+ * which the assistant toggles and which is therefore left exactly as
+ * stored. */
 function ensureSelfInDb(): Promise<void> {
   return selfSeededPromise ??= (async() => {
-    const existing = await LocalDb.get('users', LOCAL_SELF_USER_ID);
+    const existing = await LocalDb.get<any>('users', LOCAL_SELF_USER_ID);
     if(!existing) {
       await LocalDb.put('users', buildSelfUser());
+    } else if(!existing.pFlags?.self) {
+      existing.pFlags = {...existing.pFlags, self: true};
+      await LocalDb.put('users', existing);
     }
   })().catch((err) => {
     selfSeededPromise = undefined;
@@ -581,24 +642,92 @@ function materializeDialog(peerId: number) {
 // * --- contact creation core (importContacts + localMode.createContact) ---
 
 /**
- * Create (or re-use, by phone) a local contact: user object in the users
- * store, membership in the contact id set, and an (empty) dialog record —
- * the three writes that together make the contact real. Materializing the
- * dialog in the open chat list is the caller's job (materializeDialog),
- * because only some entry points want it.
+ * Create a local contact: user object in the users store, membership in
+ * the contact id set, and an (empty) dialog record — the three writes
+ * that together make the contact real. Materializing the dialog in the
+ * open chat list is the caller's job (materializeDialog), because only
+ * some entry points want it.
+ *
+ * Phase 3 upsert: when the phone already belongs to a contact, the new
+ * values OVERWRITE the stored ones — name (when a non-empty first name
+ * is given), premium (always: the create form passes its toggle state)
+ * and avatar (when a new photo was picked; without one the old avatar
+ * stays, since "no photo picked" is not "photo removed"). The user id,
+ * the dialog and its history are untouched, so editing a contact never
+ * forks the conversation.
  */
 async function createLocalContact(options: {
   firstName: string,
   lastName?: string,
   phone?: string,
   premium?: boolean,
-  photoFileId?: number
+  photoFileId?: number,
+  /** phase 3: edit-in-place target (assistant prefill) — upserts this
+   * exact record even when it has no phone to match on */
+  userId?: number
 }): Promise<{user: User.user, created: boolean}> {
   await ensureSelfInDb();
+
+  if(options.userId !== undefined) {
+    const existing = await resolveUser(options.userId);
+    if(existing) {
+      if(options.firstName) {
+        existing.first_name = options.firstName;
+        existing.last_name = options.lastName || undefined;
+      }
+      if(options.phone) {
+        (existing as any).phone = options.phone;
+      }
+      if(options.premium) {
+        existing.pFlags = {...existing.pFlags, premium: true};
+      } else if(existing.pFlags?.premium) {
+        const pFlags = {...existing.pFlags};
+        delete pFlags.premium;
+        existing.pFlags = pFlags;
+      }
+      if(options.photoFileId !== undefined) {
+        existing.photo = {
+          _: 'userProfilePhoto',
+          pFlags: {},
+          photo_id: options.photoFileId,
+          dc_id: 2
+        };
+      }
+      await LocalDb.put('users', existing);
+      const contactIds = await ensureContactIds();
+      if(!contactIds.has(existing.id)) {
+        contactIds.add(existing.id);
+        persistContactIds();
+      }
+      await ensureDialogRecord(existing.id, nowDate());
+      return {user: existing, created: false};
+    }
+  }
 
   if(options.phone) {
     const existing = await findUserByPhone(options.phone);
     if(existing) {
+      if(options.firstName) {
+        existing.first_name = options.firstName;
+        existing.last_name = options.lastName || undefined;
+      }
+      if(options.premium) {
+        existing.pFlags = {...existing.pFlags, premium: true};
+      } else if(existing.pFlags?.premium) {
+        const pFlags = {...existing.pFlags};
+        delete pFlags.premium;
+        existing.pFlags = pFlags;
+      }
+      if(options.photoFileId !== undefined) {
+        existing.photo = {
+          _: 'userProfilePhoto',
+          pFlags: {},
+          photo_id: options.photoFileId,
+          dc_id: 2
+        };
+      }
+      await LocalDb.put('users', existing);
+
       const contactIds = await ensureContactIds();
       if(!contactIds.has(existing.id)) {
         contactIds.add(existing.id);
@@ -631,43 +760,16 @@ async function createLocalContact(options: {
 // * --- the peer-reply channel (design doc §3.3) ---
 
 /**
- * Inject a message as if the peer sent it: persisted to the dataset first,
- * then fed through processLocalUpdate(updateNewMessage) — the exact path a
- * real incoming message takes, so the bubble, the dialog's top message and
- * the unread counter all move natively.
- *
- * For a group peer (peerId < 0) `options.fromId` must name the authoring
- * member; for a user peer it defaults to the peer itself.
- *
- * Before dispatching, the conversation is reloaded once so the peer's user
- * object is guaranteed to sit in the render caches — processUpdate drops a
- * message update whose author/peer it does not know ('not enough data')
- * and would leave the message in the dataset but off screen. The reload
- * is raced against a timeout so an injection can never hang.
+ * The shared tail of every injection: persist first, reload the
+ * conversation once so every referenced peer sits in the render caches
+ * (processUpdate drops an update whose author/peer it does not know),
+ * then feed updateNewMessage — the exact path a real incoming message
+ * takes, so the bubble, the dialog's top message and the unread counter
+ * all move natively. The reload is raced against a timeout so an
+ * injection can never hang.
  */
-export async function injectPeerMessage(
-  peerId: number,
-  text: string,
-  options?: {fromId?: number, date?: number, entities?: any[]}
-): Promise<any> {
-  await ensureSelfInDb();
-
-  const fromId = options?.fromId ?? (peerId > 0 ? peerId : undefined);
-  if(fromId === undefined) {
-    throw badRequestError('LOCAL_MODE_FROM_REQUIRED', 'Local mode: a group message needs an author (options.fromId)');
-  }
-
-  const message = buildTextMessage({
-    id: await nextMessageId(),
-    peer: await outputPeer(peerId),
-    fromId,
-    out: false,
-    date: options?.date ?? nowDate(),
-    text,
-    entities: options?.entities
-  });
-
-  await saveLocalMessage(peerId, message, {countUnread: fromId !== LOCAL_SELF_USER_ID});
+async function dispatchInjectedMessage(peerId: number, message: any, countUnread: boolean): Promise<any> {
+  await saveLocalMessage(peerId, message, {countUnread});
 
   if(localHooks?.reloadConversation) {
     try {
@@ -687,6 +789,44 @@ export async function injectPeerMessage(
   } as Update.updateNewMessage);
 
   return message;
+}
+
+/**
+ * Inject a message as if the peer sent it (design doc §3.3).
+ *
+ * For a group peer (peerId < 0) `options.fromId` must name the authoring
+ * member; for a user peer it defaults to the peer itself. Phase 3: with
+ * `options.media` the message carries that prebuilt MessageMedia instead
+ * of (or alongside) the text, which then becomes the caption.
+ */
+export async function injectPeerMessage(
+  peerId: number,
+  text: string,
+  options?: {fromId?: number, date?: number, entities?: any[], media?: any}
+): Promise<any> {
+  await ensureSelfInDb();
+
+  const fromId = options?.fromId ?? (peerId > 0 ? peerId : undefined);
+  if(fromId === undefined) {
+    throw badRequestError('LOCAL_MODE_FROM_REQUIRED', 'Local mode: a group message needs an author (options.fromId)');
+  }
+
+  const peer = await outputPeer(peerId);
+  const base = {
+    id: await nextMessageId(),
+    peer,
+    fromId,
+    out: false,
+    date: options?.date ?? nowDate(),
+    text,
+    entities: options?.entities
+  };
+
+  const message = options?.media ?
+    buildMediaMessage({...base, media: options.media}) :
+    buildTextMessage(base);
+
+  return dispatchInjectedMessage(peerId, message, fromId !== LOCAL_SELF_USER_ID);
 }
 
 // * --- avatar file data layer (design doc §4; the picking UI is phase 2B) ---
@@ -1126,6 +1266,10 @@ const handlers: {[method: string]: LocalHandler} = {
     }
 
     const fullUser = buildUserFull(user);
+    const wallPaper = await chatWallPaperFor(user.id);
+    if(wallPaper) {
+      (fullUser as any).chat_wallpaper = wallPaper;
+    }
     if(user.id === LOCAL_SELF_USER_ID) {
       // * the bio set through account.updateProfile lives in the meta store
       const aboutRecord = await LocalDb.get<{about?: string}>('meta', 'selfAbout');
@@ -1304,13 +1448,16 @@ const handlers: {[method: string]: LocalHandler} = {
       }
     }
 
+    const abouts = await readRegistry<string>('chatAbout');
+    const groupWallPaper = await chatWallPaperFor(peerId);
     return {
       _: 'messages.chatFull',
       full_chat: {
         _: 'chatFull',
         pFlags: {},
         id: chatId,
-        about: '',
+        about: abouts[String(chatId)] || '',
+        ...(groupWallPaper ? {chat_wallpaper: groupWallPaper} : {}),
         participants: {
           _: 'chatParticipants',
           chat_id: chatId,
@@ -1639,7 +1786,8 @@ const handlers: {[method: string]: LocalHandler} = {
       lastName: params?.last_name || undefined,
       phone: params?.phone || undefined,
       premium: !!params?.premium,
-      photoFileId
+      photoFileId,
+      userId: params?.user_id !== undefined ? +params.user_id : undefined
     });
 
     if(created) {
@@ -1684,9 +1832,11 @@ const handlers: {[method: string]: LocalHandler} = {
       throw badRequestError('PEER_ID_INVALID', 'Local mode: injectPeerMessage without a peer');
     }
 
+    const media = params?.media ? await mediaFromDescriptor(params.media) : undefined;
     return injectPeerMessage(peerId, params?.message || '', {
       fromId: params?.from_id !== undefined ? +params.from_id : undefined,
-      entities: params?.entities
+      entities: params?.entities,
+      media
     });
   }
 };
@@ -1739,3 +1889,1918 @@ export function invokeLocalApi(method: string, params: any, options?: any): Canc
   );
   return deferred;
 }
+
+
+// * ======================================================================
+// * Phase 3 (2026-12-02): media, channels, search, simulated calls,
+// * wallpapers, sticker/emoji packs, reactions, stories, sender switch,
+// * group profile editing. Everything below is additive: new handlers are
+// * merged into the same table at the bottom of this section, and the two
+// * pre-existing handlers that had to grow (upload.getFile) are replaced
+// * through the same merge. The red line still holds: every failure is a
+// * plain 400 — never 401/406.
+// * ======================================================================
+
+// * --- connection state (item 9: kill the "waiting for network" banner
+// * at its source) ---
+// * The banner component (components/connectionStatus.ts) shows whenever
+// * rootScope.getConnectionStatus()['NET-' + baseDcId] is missing or not
+// * Connected. That map is filled ONLY by real networkers dispatching
+// * 'connection_status_change' — local mode never creates one, so the map
+// * stayed empty forever. The fix announces Connected through the exact
+// * same event with the exact same payload a real networker sends, once,
+// * from the ApiManager local branch. rootScope stores it under the
+// * networker name and every consumer of the connection state (the
+// * banner, online-gated logic) sees a normally connected client; no CSS
+// * or component condition is touched.
+let localConnectedAnnounced = false;
+
+export function announceLocalConnected() {
+  if(localConnectedAnnounced) {
+    return;
+  }
+  localConnectedAnnounced = true;
+
+  const dcId = App.baseDcId || 2;
+  localHooks?.dispatchConnectionStatus?.({
+    _: 'networkerStatus',
+    status: ConnectionStatus.Connected,
+    dcId,
+    name: 'NET-' + dcId,
+    isFileNetworker: false,
+    isFileDownload: false,
+    isFileUpload: false
+  });
+}
+
+// * --- meta registries ---
+// * Whole-table records in the meta store: {key: 'registry:<name>',
+// * entries: {[id: string]: T}}. Writes are serialized through a promise
+// * chain so two handlers can never read-modify-write over each other.
+async function readRegistry<T>(name: string): Promise<{[id: string]: T}> {
+  const record = await LocalDb.get<any>('meta', 'registry:' + name);
+  return (record && record.entries) || {};
+}
+
+let registryChain: Promise<any> = Promise.resolve();
+
+function updateRegistry<T>(name: string, fn: (entries: {[id: string]: T}) => void): Promise<{[id: string]: T}> {
+  const run = async() => {
+    const entries = await readRegistry<T>(name);
+    fn(entries);
+    await LocalDb.put('meta', {key: 'registry:' + name, entries});
+    return entries;
+  };
+  const result = registryChain.then(run, run);
+  registryChain = result.catch(() => {});
+  return result;
+}
+
+/** One id space for every local file (design decision, phase 3): a
+ * document/photo id IS the files-store id of its bytes. */
+type LocalDocumentReg = {
+  fileId: number,
+  mime: string,
+  size: number,
+  width?: number,
+  height?: number,
+  /** emoji char for stickers / custom emoji */
+  alt?: string,
+  kind: 'file' | 'sticker' | 'emoji' | 'audio' | 'video',
+  fileName?: string,
+  duration?: number,
+  voice?: boolean,
+  animated?: boolean,
+  setName?: string
+};
+
+type LocalStickerSetReg = {
+  title: string,
+  kind: 'stickers' | 'emoji',
+  docIds: number[],
+  official?: boolean
+};
+
+async function registerDocument(reg: LocalDocumentReg): Promise<number> {
+  await updateRegistry<LocalDocumentReg>('documents', (entries) => {
+    entries[String(reg.fileId)] = reg;
+  });
+  return reg.fileId;
+}
+
+async function getDocumentReg(docId: number): Promise<LocalDocumentReg | undefined> {
+  const entries = await readRegistry<LocalDocumentReg>('documents');
+  return entries[String(docId)];
+}
+
+function buildDocumentObject(docId: number, reg: LocalDocumentReg): any {
+  const attributes: any[] = [];
+  if(reg.width && reg.height) {
+    attributes.push({_: 'documentAttributeImageSize', w: reg.width, h: reg.height});
+  }
+  if(reg.kind === 'sticker' || reg.kind === 'emoji') {
+    attributes.push({
+      _: 'documentAttributeSticker',
+      pFlags: {},
+      alt: reg.alt || '',
+      stickerset: {_: 'inputStickerSetEmpty'}
+    });
+  }
+  if(reg.kind === 'emoji') {
+    attributes.push({
+      _: 'documentAttributeCustomEmoji',
+      pFlags: {},
+      alt: reg.alt || '',
+      stickerset: {_: 'inputStickerSetEmpty'}
+    });
+  }
+  if(reg.kind === 'audio' || reg.voice) {
+    attributes.push({
+      _: 'documentAttributeAudio',
+      pFlags: reg.voice ? {voice: true} : {},
+      duration: reg.duration || 0
+    });
+  }
+  if(reg.kind === 'video') {
+    attributes.push({
+      _: 'documentAttributeVideo',
+      pFlags: {},
+      duration: reg.duration || 0,
+      w: reg.width || 0,
+      h: reg.height || 0
+    });
+  }
+  if(reg.animated) {
+    attributes.push({_: 'documentAttributeAnimated'});
+  }
+  if(reg.fileName) {
+    attributes.push({_: 'documentAttributeFilename', file_name: reg.fileName});
+  }
+
+  const document: any = {
+    _: 'document',
+    pFlags: {},
+    id: docId,
+    access_hash: 0,
+    file_reference: new Uint8Array(0),
+    date: nowDate(),
+    mime_type: reg.mime,
+    size: reg.size,
+    dc_id: App.baseDcId || 2,
+    attributes
+  };
+
+  // * a thumb entry pointing at the document itself (the getFile handler
+  // * ignores thumb_size and serves the whole body, which for webp
+  // * stickers / small images is exactly what the panel wants)
+  if(reg.width && reg.height) {
+    document.thumbs = [{_: 'photoSize', type: 's', w: reg.width, h: reg.height, size: reg.size}];
+  }
+
+  return document;
+}
+
+async function registerPhoto(fileId: number, width: number, height: number): Promise<void> {
+  await updateRegistry<{width: number, height: number}>('photos', (entries) => {
+    entries[String(fileId)] = {width, height};
+  });
+}
+
+async function buildPhotoObject(photoId: number): Promise<any | undefined> {
+  const file = await LocalDb.get<any>('files', photoId);
+  if(!file) {
+    return undefined;
+  }
+  const photos = await readRegistry<{width: number, height: number}>('photos');
+  const dims = photos[String(photoId)] || {width: 800, height: 600};
+  const size = {w: dims.width, h: dims.height, size: file.size};
+  return {
+    _: 'photo',
+    pFlags: {},
+    id: photoId,
+    access_hash: 0,
+    file_reference: new Uint8Array(0),
+    date: nowDate(),
+    sizes: [
+      {_: 'photoSize', type: 's', ...size},
+      {_: 'photoSize', type: 'y', ...size}
+    ],
+    dc_id: App.baseDcId || 2
+  };
+}
+
+/** buildTextMessage + a MessageMedia — the shape injectPeerMessage's
+ * media branch and every sendMedia answer share. */
+function buildMediaMessage(options: {
+  id: number,
+  peer: any,
+  fromId: number,
+  out: boolean,
+  date: number,
+  text: string,
+  entities?: any[],
+  replyTo?: any,
+  silent?: boolean,
+  media: any,
+  groupedId?: string
+}): any {
+  const message = buildTextMessage(options);
+  message.media = options.media;
+  if(options.groupedId !== undefined) {
+    message.grouped_id = options.groupedId;
+  }
+  return message;
+}
+
+// * --- upload assembly ---
+// * apiFileManager.upload() sends the body in slices keyed by a random
+// * file_id; the parts live in worker memory until a sendMedia /
+// * editChatPhoto / uploadProfilePhoto call consumes them.
+const uploadParts = new Map<string, Map<number, Uint8Array>>();
+
+function saveUploadPart(params: any): any {
+  const key = String(params?.file_id);
+  let parts = uploadParts.get(key);
+  if(!parts) {
+    parts = new Map();
+    uploadParts.set(key, parts);
+  }
+  const bytes = params?.bytes instanceof Uint8Array ? params.bytes : new Uint8Array(params?.bytes || []);
+  parts.set(params?.file_part || 0, bytes);
+  return {_: 'boolTrue'};
+}
+
+function takeUploadedFile(inputFile: any): Uint8Array {
+  const key = String(inputFile?.id);
+  const parts = uploadParts.get(key);
+  if(!parts || !inputFile?.parts) {
+    throw badRequestError('FILE_PARTS_MISSING', 'Local mode: uploaded file parts are missing');
+  }
+  uploadParts.delete(key);
+
+  let total = 0;
+  const ordered: Uint8Array[] = [];
+  for(let i = 0; i < inputFile.parts; i++) {
+    const part = parts.get(i);
+    if(!part) {
+      throw badRequestError('FILE_PARTS_MISSING', 'Local mode: an uploaded file part is missing');
+    }
+    ordered.push(part);
+    total += part.length;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for(const part of ordered) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+}
+
+function mimeFromName(name: string | undefined, fallback: string): string {
+  const ext = (name || '').split('.').pop()?.toLowerCase();
+  switch(ext) {
+    case 'jpg': case 'jpeg': return 'image/jpeg';
+    case 'png': return 'image/png';
+    case 'gif': return 'image/gif';
+    case 'webp': return 'image/webp';
+    case 'mp3': return 'audio/mpeg';
+    case 'ogg': case 'opus': return 'audio/ogg';
+    case 'm4a': return 'audio/mp4';
+    case 'mp4': return 'video/mp4';
+    case 'webm': return 'video/webm';
+    case 'pdf': return 'application/pdf';
+    default: return fallback;
+  }
+}
+
+/** Pixel size from raw image bytes (PNG/JPEG/GIF/WebP); undefined when
+ * the format is not recognized — callers fall back to 800x600. */
+function imageSizeFromBytes(bytes: Uint8Array): {width: number, height: number} | undefined {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  try {
+    // PNG
+    if(bytes.length > 24 && view.getUint32(0) === 0x89504E47) {
+      return {width: view.getUint32(16), height: view.getUint32(20)};
+    }
+    // GIF
+    if(bytes.length > 10 && view.getUint32(0) === 0x47494638) {
+      return {width: view.getUint16(6, true), height: view.getUint16(8, true)};
+    }
+    // WebP
+    if(bytes.length > 30 && view.getUint32(0) === 0x52494646 && view.getUint32(8) === 0x57454250) {
+      const kind = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+      if(kind === 'VP8 ') {
+        return {width: view.getUint16(26, true) & 0x3FFF, height: view.getUint16(28, true) & 0x3FFF};
+      }
+      if(kind === 'VP8L') {
+        const bits = view.getUint32(21, true);
+        return {width: (bits & 0x3FFF) + 1, height: ((bits >> 14) & 0x3FFF) + 1};
+      }
+      if(kind === 'VP8X') {
+        return {
+          width: (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16)) + 1,
+          height: (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16)) + 1
+        };
+      }
+    }
+    // JPEG: scan for a SOF marker
+    if(bytes.length > 4 && view.getUint16(0) === 0xFFD8) {
+      let offset = 2;
+      while(offset + 9 < bytes.length) {
+        if(bytes[offset] !== 0xFF) {
+          offset++;
+          continue;
+        }
+        const marker = bytes[offset + 1];
+        if(marker >= 0xC0 && marker <= 0xCF && marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC) {
+          return {width: view.getUint16(offset + 7), height: view.getUint16(offset + 5)};
+        }
+        const length = view.getUint16(offset + 2);
+        if(length < 2) break;
+        offset += 2 + length;
+      }
+    }
+  } catch(err) {}
+  return undefined;
+}
+
+function base64ToBytes(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for(let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+// * --- built-in + seeded packs ---
+// * Seeding is idempotent: the registries persist, and a seeded flag in
+// * the meta store keeps restarts from duplicating documents.
+async function ensureBuiltinSets(): Promise<void> {
+  const flag = await LocalDb.get<any>('meta', 'builtinSetsSeeded');
+  if(flag?.done) {
+    return;
+  }
+
+  const sets = await readRegistry<LocalStickerSetReg>('stickerSets');
+  const registerSetDocs = async(
+    shortName: string,
+    title: string,
+    kind: 'stickers' | 'emoji',
+    items: {alt: string, width: number, height: number, mime: string, bytes: Uint8Array}[],
+    official: boolean
+  ) => {
+    const docIds: number[] = [];
+    for(const item of items) {
+      const fileId = await putLocalFile(item.bytes, item.mime);
+      await registerDocument({
+        fileId,
+        mime: item.mime,
+        size: item.bytes.length,
+        width: item.width,
+        height: item.height,
+        alt: item.alt,
+        kind,
+        animated: item.mime === 'application/x-tgsticker',
+        setName: shortName
+      });
+      docIds.push(fileId);
+    }
+    sets[shortName] = {title, kind, docIds, official};
+  };
+
+  // * built-in custom emoji (status icons + reactions + emoji panel)
+  await registerSetDocs('LocalEmoji', '本地常用表情', 'emoji',
+    BUILTIN_EMOJI_ASSETS.map((asset) => ({
+      alt: asset.alt, width: 128, height: 128, mime: asset.mime, bytes: base64ToBytes(asset.bytesBase64)
+    })), true);
+
+  // * built-in starter stickers (panel works offline out of the box)
+  await registerSetDocs(BUILTIN_STICKER_SET.shortName, BUILTIN_STICKER_SET.title, 'stickers',
+    BUILTIN_STICKER_SET.stickers.map((sticker) => ({
+      alt: sticker.alt, width: sticker.width, height: sticker.height, mime: 'image/webp', bytes: base64ToBytes(sticker.base64)
+    })), true);
+
+  // * packs poured in before the build (seed-packs/, see its README)
+  for(const pack of SEED_PACKS) {
+    await registerSetDocs(pack.shortName, pack.title, pack.kind,
+      pack.items.map((item) => ({
+        alt: item.alt, width: item.width, height: item.height, mime: item.mime, bytes: base64ToBytes(item.base64)
+      })), true);
+  }
+
+  await updateRegistry<LocalStickerSetReg>('stickerSets', (entries) => {
+    Object.assign(entries, sets);
+  });
+  await LocalDb.put('meta', {key: 'builtinSetsSeeded', done: true});
+}
+
+/** Stable numeric id for a sticker set (the TL StickerSet.id). */
+function stickerSetId(shortName: string): number {
+  let hash = 0;
+  for(let i = 0; i < shortName.length; i++) {
+    hash = ((hash * 31) + shortName.charCodeAt(i)) | 0;
+  }
+  return Math.abs(hash) + 1;
+}
+
+async function buildStickerSetObject(shortName: string, reg: LocalStickerSetReg): Promise<any> {
+  return {
+    _: 'stickerSet',
+    pFlags: {
+      official: !!reg.official,
+      emojis: reg.kind === 'emoji' ? true : undefined
+    },
+    id: stickerSetId(shortName),
+    access_hash: 0,
+    title: reg.title,
+    short_name: shortName,
+    count: reg.docIds.length,
+    hash: 0
+  };
+}
+
+async function documentsOf(docIds: number[]): Promise<any[]> {
+  const out: any[] = [];
+  for(const docId of docIds) {
+    const reg = await getDocumentReg(docId);
+    if(reg) {
+      out.push(buildDocumentObject(docId, reg));
+    }
+  }
+  return out;
+}
+
+
+// * --- sender switch (item 10) ---
+// * Per-peer record of who the composer currently speaks as. Absent (or
+// * self) means "myself". The data layer consults it in sendMedia /
+// * sendMultiMedia; text is rerouted one level up in appMessagesManager
+// * because sendText never reaches a sendMedia-style handler.
+async function getSenderSwitch(peerId: number): Promise<{fromId: number} | undefined> {
+  const entries = await readRegistry<{fromId: number}>('senderSwitch');
+  const entry = entries[String(peerId)];
+  return entry && entry.fromId && entry.fromId !== LOCAL_SELF_USER_ID ? {fromId: entry.fromId} : undefined;
+}
+
+async function setSenderSwitch(peerId: number, fromId: number): Promise<void> {
+  await updateRegistry<{fromId: number}>('senderSwitch', (entries) => {
+    if(fromId && fromId !== LOCAL_SELF_USER_ID) {
+      entries[String(peerId)] = {fromId};
+    } else {
+      delete entries[String(peerId)];
+    }
+  });
+}
+
+// * --- InputMedia -> MessageMedia (upload assembly lands here) ---
+async function mediaFromInputMedia(inputMedia: any): Promise<any> {
+  switch(inputMedia?._) {
+    case 'inputMediaUploadedPhoto': {
+      const bytes = takeUploadedFile(inputMedia.file);
+      const mime = mimeFromName(inputMedia.file?.name, 'image/jpeg');
+      const fileId = await putLocalFile(bytes, mime);
+      const dims = imageSizeFromBytes(bytes) || {width: 800, height: 600};
+      await registerPhoto(fileId, dims.width, dims.height);
+      const photo = await buildPhotoObject(fileId);
+      return {_: 'messageMediaPhoto', pFlags: {}, photo};
+    }
+
+    case 'inputMediaUploadedDocument': {
+      const bytes = takeUploadedFile(inputMedia.file);
+      const attrs: any[] = inputMedia.attributes || [];
+      const fileNameAttr = attrs.find((attr) => attr._ === 'documentAttributeFilename');
+      const audioAttr = attrs.find((attr) => attr._ === 'documentAttributeAudio');
+      const videoAttr = attrs.find((attr) => attr._ === 'documentAttributeVideo');
+      const stickerAttr = attrs.find((attr) => attr._ === 'documentAttributeSticker');
+      const imageSizeAttr = attrs.find((attr) => attr._ === 'documentAttributeImageSize');
+      const fileName = fileNameAttr?.file_name || inputMedia.file?.name || 'file';
+      const mime = inputMedia.mime_type || mimeFromName(fileName, 'application/octet-stream');
+      const fileId = await putLocalFile(bytes, mime);
+
+      let kind: LocalDocumentReg['kind'] = 'file';
+      if(audioAttr) kind = 'audio';
+      else if(videoAttr) kind = 'video';
+      else if(stickerAttr) kind = 'sticker';
+
+      const reg: LocalDocumentReg = {
+        fileId,
+        mime,
+        size: bytes.length,
+        kind,
+        fileName: kind === 'file' || kind === 'audio' || kind === 'video' ? fileName : undefined,
+        duration: audioAttr?.duration ?? videoAttr?.duration,
+        voice: audioAttr ? !!audioAttr.pFlags?.voice : undefined,
+        width: imageSizeAttr?.w ?? videoAttr?.w,
+        height: imageSizeAttr?.h ?? videoAttr?.h,
+        alt: stickerAttr?.alt,
+        animated: attrs.some((attr) => attr._ === 'documentAttributeAnimated') || mime === 'application/x-tgsticker'
+      };
+      if(kind === 'file' && mime.startsWith('image/')) {
+        const dims = imageSizeFromBytes(bytes);
+        if(dims) {
+          reg.width = dims.width;
+          reg.height = dims.height;
+        }
+      }
+
+      await registerDocument(reg);
+      return {_: 'messageMediaDocument', pFlags: {}, document: buildDocumentObject(fileId, reg)};
+    }
+
+    case 'inputMediaPhoto': {
+      const photo = await buildPhotoObject(+inputMedia.id?.id);
+      if(!photo) {
+        throw badRequestError('PHOTO_INVALID', 'Local mode: unknown local photo');
+      }
+      return {_: 'messageMediaPhoto', pFlags: {}, photo};
+    }
+
+    case 'inputMediaDocument': {
+      const docId = +inputMedia.id?.id;
+      const reg = await getDocumentReg(docId);
+      if(!reg) {
+        throw badRequestError('DOCUMENT_INVALID', 'Local mode: unknown local document');
+      }
+      return {_: 'messageMediaDocument', pFlags: {}, document: buildDocumentObject(docId, reg)};
+    }
+
+    default:
+      throw badRequestError('INPUT_MEDIA_INVALID', 'Local mode: unsupported input media ' + inputMedia?._);
+  }
+}
+
+/** Media descriptor coming from the assistant / sender-switch inject
+ * path (raw bytes, not an upload) -> MessageMedia. */
+async function mediaFromDescriptor(desc: any): Promise<any> {
+  // * references to already-stored media (sticker/document resends and
+  // * the sender-switch reroute of panel picks)
+  if(desc.kind === 'documentRef') {
+    const reg = await getDocumentReg(+desc.document_id);
+    if(!reg) {
+      throw badRequestError('DOCUMENT_INVALID', 'Local mode: unknown local document');
+    }
+    return {_: 'messageMediaDocument', pFlags: {}, document: buildDocumentObject(+desc.document_id, reg)};
+  }
+  if(desc.kind === 'photoRef') {
+    const photo = await buildPhotoObject(+desc.photo_id);
+    if(!photo) {
+      throw badRequestError('PHOTO_INVALID', 'Local mode: unknown local photo');
+    }
+    return {_: 'messageMediaPhoto', pFlags: {}, photo};
+  }
+
+  const bytes: Uint8Array = desc.bytes instanceof Uint8Array ? desc.bytes : new Uint8Array(desc.bytes || []);
+  const mime = desc.mime || 'application/octet-stream';
+  const fileId = await putLocalFile(bytes, mime);
+
+  if(desc.kind === 'photo') {
+    const dims = (desc.width && desc.height) ?
+      {width: desc.width, height: desc.height} :
+      imageSizeFromBytes(bytes) || {width: 800, height: 600};
+    await registerPhoto(fileId, dims.width, dims.height);
+    return {_: 'messageMediaPhoto', pFlags: {}, photo: await buildPhotoObject(fileId)};
+  }
+
+  const kind: LocalDocumentReg['kind'] =
+    desc.kind === 'voice' || desc.kind === 'audio' ? 'audio' :
+    desc.kind === 'video' ? 'video' :
+    desc.kind === 'sticker' ? 'sticker' :
+    desc.kind === 'emoji' ? 'emoji' : 'file';
+  const reg: LocalDocumentReg = {
+    fileId,
+    mime,
+    size: bytes.length,
+    kind,
+    fileName: desc.file_name,
+    duration: desc.duration,
+    voice: desc.kind === 'voice',
+    width: desc.width,
+    height: desc.height,
+    alt: desc.alt,
+    animated: mime === 'application/x-tgsticker'
+  };
+  await registerDocument(reg);
+  return {_: 'messageMediaDocument', pFlags: {}, document: buildDocumentObject(fileId, reg)};
+}
+
+/** The Updates answer for a media send: the manager feeds it through
+ * processUpdateMessage exactly like a real server answer, which is what
+ * reconciles the pending bubble with the stored message. Channel peers
+ * get updateNewChannelMessage, everything else updateNewMessage. */
+async function buildUpdatesForSent(peerId: number, messages: any[]): Promise<any> {
+  const chat = peerId < 0 ? await resolveChat(-peerId) : undefined;
+  const isChannel = chat?._ === 'channel';
+  const updates: any[] = [];
+  for(const message of messages) {
+    const pts = await nextPts();
+    updates.push(isChannel ?
+      {_: 'updateNewChannelMessage', message, pts, pts_count: 1} :
+      {_: 'updateNewMessage', message, pts, pts_count: 1});
+  }
+  const {users, chats} = await datasetPeers();
+  return {_: 'updates', updates, users, chats, date: nowDate(), seq: 0};
+}
+
+// * --- search (item 4) ---
+function messageMatchesFilter(message: any, filter: any): boolean {
+  const media = message.media;
+  const docAttrs: any[] = media?.document?.attributes || [];
+  switch(filter?._ || 'inputMessagesFilterEmpty') {
+    case 'inputMessagesFilterEmpty':
+      return true;
+    case 'inputMessagesFilterPhotos':
+      return media?._ === 'messageMediaPhoto';
+    case 'inputMessagesFilterPhotoVideo':
+      return media?._ === 'messageMediaPhoto' ||
+        (media?._ === 'messageMediaDocument' && (media.document?.mime_type || '').startsWith('video/'));
+    case 'inputMessagesFilterDocument':
+      return media?._ === 'messageMediaDocument';
+    case 'inputMessagesFilterVoice':
+      return media?._ === 'messageMediaDocument' &&
+        docAttrs.some((attr) => attr._ === 'documentAttributeAudio' && attr.pFlags?.voice);
+    case 'inputMessagesFilterMusic':
+      return media?._ === 'messageMediaDocument' &&
+        docAttrs.some((attr) => attr._ === 'documentAttributeAudio' && !attr.pFlags?.voice);
+    case 'inputMessagesFilterPhoneCalls':
+      return message._ === 'messageService' && message.action?._ === 'messageActionPhoneCall';
+    default:
+      // * unmodelled filters (round video, GIFs, URLs, ...) degrade to a
+      // * plain pass so the tab still shows its text matches
+      return true;
+  }
+}
+
+function filterMessages(messages: any[], params: any): any[] {
+  const q = (params?.q || '').toLowerCase();
+  let out = messages.filter((message) =>
+    messageMatchesFilter(message, params?.filter) &&
+    (!q || (message.message || '').toLowerCase().includes(q)));
+  const fromId = params?.from_id ? inputUserToId(params.from_id) : undefined;
+  if(fromId !== undefined) {
+    out = out.filter((message) => message.from_id?.user_id === fromId);
+  }
+  if(params?.min_date) {
+    out = out.filter((message) => message.date >= params.min_date);
+  }
+  if(params?.max_date) {
+    out = out.filter((message) => message.date <= params.max_date);
+  }
+  return out.sort((a, b) => b.id - a.id);
+}
+
+async function searchGlobalDataset(params: any): Promise<any> {
+  const dialogs = await LocalDb.getAll<LocalDialogRecord>('dialogs');
+  let all: any[] = [];
+  for(const dialog of dialogs) {
+    const records = await LocalDb.getMessagesByPeer(dialog.peerId);
+    all = all.concat(records.map((record) => record.message));
+  }
+  const matched = filterMessages(all, params);
+  const total = matched.length;
+
+  let start = params?.offset_rate || 0;
+  if(params?.offset_id) {
+    const idx = matched.findIndex((message) => message.id === params.offset_id &&
+      (!params.offset_peer || inputPeerToPeerId(params.offset_peer) === undefined ||
+        message.peer_id?.user_id === inputPeerToPeerId(params.offset_peer) ||
+        message.peer_id?.chat_id === -(inputPeerToPeerId(params.offset_peer) || 0) ||
+        message.peer_id?.channel_id === -(inputPeerToPeerId(params.offset_peer) || 0)));
+    if(idx >= 0) {
+      start = idx + 1 + (params?.add_offset || 0);
+    }
+  }
+  const limit = params?.limit || 50;
+  const page = matched.slice(start, start + limit);
+  const {users, chats} = await datasetPeers();
+
+  const result: any = {
+    _: 'messages.messagesSlice',
+    pFlags: {},
+    count: total,
+    messages: page,
+    topics: [],
+    chats,
+    users
+  };
+  if(start + page.length < total) {
+    result.next_rate = start + page.length;
+  }
+  return result;
+}
+
+// * --- wallpapers (item 6) ---
+const LOCAL_WALLPAPERS: {id: number, slug: string, background: number, second?: number, rotation?: number}[] = [
+  {id: 1000001, slug: 'local-midnight', background: 0x1B273B, second: 0x0E1622},
+  {id: 1000002, slug: 'local-forest', background: 0x1E3A2F, second: 0x12241C},
+  {id: 1000003, slug: 'local-wine', background: 0x3B1E24, second: 0x241116},
+  {id: 1000004, slug: 'local-violet', background: 0x2A1B3D, second: 0x4A2B6D, rotation: 45},
+  {id: 1000005, slug: 'local-sunset', background: 0x3D2A1B, second: 0x6D4A2B, rotation: 45},
+  {id: 1000006, slug: 'local-paper', background: 0xE8EAED, second: 0xD5D9DE}
+];
+
+function buildWallPaperObject(def: typeof LOCAL_WALLPAPERS[number]): any {
+  const settings: any = {
+    _: 'wallPaperSettings',
+    pFlags: {},
+    background_color: def.background
+  };
+  if(def.second !== undefined) {
+    settings.second_background_color = def.second;
+  }
+  if(def.rotation !== undefined) {
+    settings.rotation = def.rotation;
+  }
+  return {
+    _: 'wallPaper',
+    pFlags: {default: true},
+    id: def.id,
+    access_hash: 0,
+    slug: def.slug,
+    settings
+  };
+}
+
+function findLocalWallPaper(input: any): any | undefined {
+  if(!input) {
+    return undefined;
+  }
+  const def = LOCAL_WALLPAPERS.find((wp) =>
+    (input.slug && wp.slug === input.slug) ||
+    (input.id !== undefined && wp.id === +input.id));
+  return def ? buildWallPaperObject(def) : undefined;
+}
+
+async function chatWallPaperFor(peerId: number): Promise<any | undefined> {
+  const entries = await readRegistry<any>('chatWallPapers');
+  return entries[String(peerId)];
+}
+
+
+// * --- phase 3 handler table (merged into `handlers` below) ---
+const phase3Handlers: {[method: string]: LocalHandler} = {
+  // * --- uploads: parts are assembled in memory and consumed by the
+  // * send / photo calls (see takeUploadedFile) ---
+  'upload.saveFilePart': async(params) => saveUploadPart(params),
+  'upload.saveBigFilePart': async(params) => saveUploadPart(params),
+
+  // * --- downloads: every local location kind resolves to a files-store
+  // * id (peer photos already did; photo/document locations join them —
+  // * a document/photo id IS its file id, see LocalDocumentReg) ---
+  'upload.getFile': async(params) => {
+    const location = params?.location;
+    let fileId: number | undefined;
+    if(location?._ === 'inputPeerPhotoFileLocation' || location?._ === 'inputProfilePhotoFileLocation') {
+      fileId = +location.photo_id;
+    } else if(location?._ === 'inputPhotoFileLocation' || location?._ === 'inputDocumentFileLocation') {
+      fileId = +location.id;
+    }
+
+    if(fileId === undefined || Number.isNaN(fileId)) {
+      log.warn('unhandled getFile location', location?._);
+      throw notImplementedError('upload.getFile');
+    }
+
+    const file = await LocalDb.get<any>('files', fileId);
+    if(!file) {
+      throw badRequestError('FILE_ID_INVALID', 'Local mode: unknown local file');
+    }
+
+    const offset = params?.offset || 0;
+    const limit = params?.limit || file.size;
+    const bytes = new Uint8Array(file.bytes).subarray(offset, offset + limit);
+    return {
+      _: 'upload.file',
+      type: storageFileType(file.mime),
+      mtime: file.mtime,
+      bytes
+    };
+  },
+
+  // * --- sending media (item 1) ---
+  'messages.sendMedia': async(params) => {
+    await ensureSelfInDb();
+    const peerId = inputPeerToPeerId(params?.peer);
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: sendMedia without a peer');
+    }
+
+    const media = await mediaFromInputMedia(params?.media);
+    // * sender switch: media sent while switched is authored by the
+    // * selected member, same as text (the Updates answer reconciles the
+    // * pending bubble onto the member's message)
+    const switched = await getSenderSwitch(peerId);
+    const message = buildMediaMessage({
+      id: await nextMessageId(),
+      peer: await outputPeer(peerId),
+      fromId: switched ? switched.fromId : LOCAL_SELF_USER_ID,
+      out: !switched,
+      date: nowDate(),
+      text: params?.message || '',
+      entities: params?.entities,
+      replyTo: inputReplyToHeader(params?.reply_to),
+      silent: !!params?.silent,
+      media
+    });
+    await saveLocalMessage(peerId, message, {
+      randomId: params?.random_id !== undefined ? String(params.random_id) : undefined
+    });
+    return buildUpdatesForSent(peerId, [message]);
+  },
+
+  'messages.sendMultiMedia': async(params) => {
+    await ensureSelfInDb();
+    const peerId = inputPeerToPeerId(params?.peer);
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: sendMultiMedia without a peer');
+    }
+
+    const switched = await getSenderSwitch(peerId);
+    const peer = await outputPeer(peerId);
+    const messages: any[] = [];
+    let groupedId: string | undefined;
+    for(const item of params?.media || []) {
+      const media = await mediaFromInputMedia(item.media);
+      const id = await nextMessageId();
+      if(groupedId === undefined) {
+        groupedId = String(id);
+      }
+      const message = buildMediaMessage({
+        id,
+        peer,
+        fromId: switched ? switched.fromId : LOCAL_SELF_USER_ID,
+        out: !switched,
+        date: nowDate(),
+        text: item.message || '',
+        entities: item.entities,
+        media,
+        groupedId
+      });
+      await saveLocalMessage(peerId, message, {
+        randomId: item.random_id !== undefined ? String(item.random_id) : undefined
+      });
+      messages.push(message);
+    }
+    return buildUpdatesForSent(peerId, messages);
+  },
+
+  // * --- search (item 4): same messagesSlice shape as getHistory, so
+  // * the native result list + jump-to-message pipeline just works ---
+  'messages.search': async(params) => {
+    await ensureSelfInDb();
+    const peerId = inputPeerToPeerId(params?.peer);
+    if(peerId === undefined || params?.peer?._ === 'inputPeerEmpty') {
+      return searchGlobalDataset(params);
+    }
+
+    const records = await LocalDb.getMessagesByPeer(peerId);
+    const matched = filterMessages(records.map((record) => record.message), params);
+    const total = matched.length;
+    let start = 0;
+    if(params?.offset_id) {
+      const idx = matched.findIndex((message) => message.id === params.offset_id);
+      start = idx >= 0 ? idx + 1 + (params?.add_offset || 0) : 0;
+    }
+    const limit = params?.limit || 50;
+    const {users, chats} = await datasetPeers();
+    return {
+      _: 'messages.messagesSlice',
+      pFlags: {},
+      count: total,
+      offset_id_offset: start,
+      messages: matched.slice(start, start + limit),
+      topics: [],
+      chats,
+      users
+    };
+  },
+
+  'messages.searchGlobal': async(params) => {
+    await ensureSelfInDb();
+    return searchGlobalDataset(params);
+  },
+
+  // * --- quick reactions (item 6): the available set is backed by the
+  // * built-in emoji documents; sendReaction replaces the own set on the
+  // * stored message and answers with updateMessageReactions ---
+  'messages.getAvailableReactions': async() => {
+    await ensureBuiltinSets();
+    const documents = await readRegistry<LocalDocumentReg>('documents');
+    const reactions: any[] = [];
+    for(const alt of ['👍', '❤️', '🔥', '🎉', '😂', '⭐', '💎', '👑', '🚀', '🐸']) {
+      const entry = Object.entries(documents).find(([, reg]) => reg.kind === 'emoji' && reg.alt === alt);
+      if(!entry) {
+        continue;
+      }
+      const doc = buildDocumentObject(+entry[0], entry[1]);
+      reactions.push({
+        _: 'availableReaction',
+        pFlags: {},
+        emoticon: alt,
+        title: alt,
+        static_icon: doc,
+        appear_icon: doc,
+        select_icon: doc,
+        activate_icon: doc,
+        effect_icon: doc,
+        around_animation: doc,
+        center_icon: doc
+      });
+    }
+    return {_: 'messages.availableReactions', hash: 0, reactions};
+  },
+
+  'messages.sendReaction': async(params) => {
+    const peerId = inputPeerToPeerId(params?.peer);
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: sendReaction without a peer');
+    }
+    const record = await LocalDb.get<LocalMessageRecord>('messages', LocalDb.messageKey(peerId, params?.msg_id));
+    if(!record) {
+      throw badRequestError('MESSAGE_ID_INVALID', 'Local mode: sendReaction for an unknown message');
+    }
+
+    const reactions: any[] = params?.reaction || [];
+    record.ownReactions = reactions.length ? reactions : undefined;
+    const messageReactions = {
+      _: 'messageReactions',
+      pFlags: {},
+      min: false,
+      results: reactions.map((reaction) => ({
+        _: 'reactionCount',
+        reaction,
+        count: 1,
+        chosen_order: 0
+      })),
+      recent_reactions: reactions.map((reaction) => ({
+        _: 'messagePeerReaction',
+        peer_id: peerUserPeer(LOCAL_SELF_USER_ID),
+        date: nowDate(),
+        reaction
+      }))
+    };
+    if(reactions.length) {
+      record.message.reactions = messageReactions;
+    } else {
+      delete record.message.reactions;
+    }
+    await LocalDb.put('messages', record);
+
+    return {
+      _: 'updates',
+      updates: [{
+        _: 'updateMessageReactions',
+        peer: record.message.peer_id,
+        msg_id: record.id,
+        reactions: messageReactions
+      }],
+      users: [],
+      chats: [],
+      date: nowDate(),
+      seq: 0
+    };
+  },
+
+  // * --- sticker / emoji packs (items 6+7 merged): built-in sets,
+  // * build-time seeded packs and runtime-imported packs all live in the
+  // * same registries, so the panel shows them side by side and they
+  // * survive restarts ---
+  'messages.getAllStickers': async() => {
+    await ensureBuiltinSets();
+    const sets = await readRegistry<LocalStickerSetReg>('stickerSets');
+    const objects: any[] = [];
+    for(const [shortName, reg] of Object.entries(sets)) {
+      objects.push(await buildStickerSetObject(shortName, reg));
+    }
+    return {_: 'messages.allStickers', hash: 0, sets: objects};
+  },
+
+  'messages.getStickerSet': async(params) => {
+    await ensureBuiltinSets();
+    const sets = await readRegistry<LocalStickerSetReg>('stickerSets');
+    const input = params?.stickerset;
+    let shortName: string | undefined;
+    if(input?._ === 'inputStickerSetShortName') {
+      shortName = input.short_name;
+    } else if(input?._ === 'inputStickerSetID') {
+      shortName = Object.keys(sets).find((name) => stickerSetId(name) === +input.id);
+    }
+    const reg = shortName ? sets[shortName] : undefined;
+    if(!shortName || !reg) {
+      throw badRequestError('STICKERSET_INVALID', 'Local mode: unknown sticker set');
+    }
+
+    const documents: any[] = [];
+    const packs: any[] = [];
+    for(const docId of reg.docIds) {
+      const docReg = await getDocumentReg(docId);
+      if(!docReg) {
+        continue;
+      }
+      documents.push(buildDocumentObject(docId, docReg));
+      packs.push({_: 'stickerPack', emoticon: docReg.alt || '', documents: [docId]});
+    }
+    return {
+      _: 'messages.stickerSet',
+      set: await buildStickerSetObject(shortName, reg),
+      packs,
+      keywords: [],
+      documents
+    };
+  },
+
+  'messages.getRecentStickers': async() => {
+    const record = await LocalDb.get<any>('meta', 'recentStickers');
+    const docIds: number[] = record?.docIds || [];
+    return {_: 'messages.recentStickers', hash: 0, stickers: await documentsOf(docIds)};
+  },
+
+  'messages.saveRecentSticker': async(params) => {
+    const docId = +params?.id?.id;
+    if(docId) {
+      const record = await LocalDb.get<any>('meta', 'recentStickers');
+      const docIds: number[] = [docId, ...((record?.docIds || []) as number[]).filter((id) => id !== docId)].slice(0, 20);
+      await LocalDb.put('meta', {key: 'recentStickers', docIds});
+    }
+    return {_: 'boolTrue'};
+  },
+
+  'messages.getFavedStickers': async() => ({_: 'messages.favedStickers', hash: 0, stickers: []}),
+
+  'messages.getArchivedStickers': async() => ({_: 'messages.archivedStickers', count: 0, sets: []}),
+
+  // * --- custom emoji documents (item 7): status icons, message emoji
+  // * and reaction icons all resolve through here ---
+  'messages.getCustomEmojiDocuments': async(params) => {
+    await ensureBuiltinSets();
+    const out: any[] = [];
+    for(const id of params?.document_id || []) {
+      const reg = await getDocumentReg(+id);
+      if(reg) {
+        out.push(buildDocumentObject(+id, reg));
+      }
+    }
+    return out;
+  },
+
+  // * --- wallpapers (item 6) ---
+  'account.getWallPapers': async() => ({
+    _: 'account.wallPapers',
+    hash: 0,
+    wallpapers: LOCAL_WALLPAPERS.map(buildWallPaperObject)
+  }),
+
+  'account.getWallPaper': async(params) => {
+    const wallPaper = findLocalWallPaper(params?.wallpaper);
+    if(!wallPaper) {
+      throw badRequestError('WALLPAPER_INVALID', 'Local mode: unknown wallpaper');
+    }
+    return {_: 'account.wallPaper', wallpapers: [wallPaper], users: []};
+  },
+
+  'messages.setChatWallPaper': async(params) => {
+    const peerId = inputPeerToPeerId(params?.peer);
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: setChatWallPaper without a peer');
+    }
+
+    let wallPaper: any | undefined;
+    if(!params?.revert) {
+      wallPaper = findLocalWallPaper(params?.wallpaper);
+      if(!wallPaper) {
+        throw badRequestError('WALLPAPER_INVALID', 'Local mode: unknown wallpaper');
+      }
+    }
+    await updateRegistry<any>('chatWallPapers', (entries) => {
+      if(wallPaper) {
+        entries[String(peerId)] = wallPaper;
+      } else {
+        delete entries[String(peerId)];
+      }
+    });
+
+    const update: any = {_: 'updatePeerWallPaper', peer: await outputPeer(peerId)};
+    if(wallPaper) {
+      update.wall_paper = wallPaper;
+    }
+    const {users, chats} = await datasetPeers();
+    return {_: 'updates', updates: [update], users, chats, date: nowDate(), seq: 0};
+  }
+};
+
+
+function channelIdFromInput(input: any): number | undefined {
+  if(!input) {
+    return undefined;
+  }
+  if(input.channel_id !== undefined) {
+    return +input.channel_id;
+  }
+  if(input._ === 'inputPeerChannel') {
+    return +input.channel_id;
+  }
+  return undefined;
+}
+
+async function channelMemberIds(chatId: number): Promise<number[]> {
+  const entries = await readRegistry<number[]>('channelMembers');
+  return entries[String(chatId)] || [LOCAL_SELF_USER_ID];
+}
+
+/** Shared by messages.editChatPhoto / channels.editPhoto: consume the
+ * uploaded photo (or an earlier local photo, or empty) and set it as the
+ * chat's photo through the same setPeerPhotoFile the assistant uses, so
+ * list rows, headers and profile pages all read the same record. A
+ * service message announces the change, like the real client shows. */
+async function applyChatPhoto(chatId: number, inputPhoto: any): Promise<any | undefined> {
+  const peerId = -chatId;
+  if(!inputPhoto || inputPhoto._ === 'inputChatPhotoEmpty') {
+    await setPeerPhotoFile(peerId, undefined);
+    return undefined;
+  }
+
+  let fileId: number | undefined;
+  if(inputPhoto._ === 'inputChatUploadedPhoto') {
+    const bytes = takeUploadedFile(inputPhoto.file);
+    fileId = await putLocalFile(bytes, mimeFromName(inputPhoto.file?.name, 'image/jpeg'));
+    const dims = imageSizeFromBytes(bytes) || {width: 800, height: 600};
+    await registerPhoto(fileId, dims.width, dims.height);
+  } else if(inputPhoto._ === 'inputChatPhoto') {
+    fileId = +inputPhoto.id?.id;
+  }
+  if(fileId === undefined) {
+    return undefined;
+  }
+
+  await setPeerPhotoFile(peerId, fileId);
+  const photo = await buildPhotoObject(fileId);
+  if(!photo) {
+    return undefined;
+  }
+  const message: any = {
+    _: 'messageService',
+    pFlags: {},
+    id: await nextMessageId(),
+    from_id: peerUserPeer(LOCAL_SELF_USER_ID),
+    peer_id: await outputPeer(peerId),
+    date: nowDate(),
+    action: {_: 'messageActionChatEditPhoto', photo}
+  };
+  await saveLocalMessage(peerId, message, {});
+  return message;
+}
+
+const phase3Handlers2: {[method: string]: LocalHandler} = {
+  // * --- channels / supergroups (item 2) ---
+  'channels.createChannel': async(params) => {
+    await ensureSelfInDb();
+    const megagroup = !!params?.megagroup;
+    const channel = buildLocalChannel({
+      id: await nextChatId(),
+      title: params?.title || '未命名频道',
+      megagroup
+    });
+    await LocalDb.put('chats', channel);
+    if(params?.about) {
+      const about = params.about;
+      await updateRegistry<string>('chatAbout', (entries) => {
+        entries[String(channel.id)] = about;
+      });
+    }
+    await updateRegistry<number[]>('channelMembers', (entries) => {
+      entries[String(channel.id)] = [LOCAL_SELF_USER_ID];
+    });
+
+    // * the creation service message gives the new dialog its top
+    // * message, so it lists and opens like any other conversation
+    const peerId = -channel.id;
+    const message: any = {
+      _: 'messageService',
+      pFlags: {},
+      id: await nextMessageId(),
+      from_id: peerUserPeer(LOCAL_SELF_USER_ID),
+      peer_id: {_: 'peerChannel', channel_id: channel.id},
+      date: nowDate(),
+      action: {_: 'messageActionChannelCreate', title: channel.title}
+    };
+    await saveLocalMessage(peerId, message, {});
+
+    const {users} = await datasetPeers();
+    return {_: 'updates', updates: [], users, chats: [channel], date: nowDate(), seq: 0};
+  },
+
+  'channels.inviteToChannel': async(params) => {
+    const chatId = channelIdFromInput(params?.channel);
+    const channel = chatId !== undefined ? await resolveChat(chatId) : undefined;
+    if(!channel || channel._ !== 'channel') {
+      throw badRequestError('CHANNEL_INVALID', 'Local mode: unknown channel');
+    }
+    const invited: number[] = [];
+    for(const input of params?.users || []) {
+      const id = inputUserToId(input);
+      if(id !== undefined) {
+        invited.push(id);
+      }
+    }
+    await updateRegistry<number[]>('channelMembers', (entries) => {
+      const current = entries[String(chatId)] || [LOCAL_SELF_USER_ID];
+      entries[String(chatId)] = [...new Set([...current, ...invited])];
+    });
+    const users: any[] = [];
+    for(const id of invited) {
+      const user = await resolveUser(id);
+      if(user) {
+        users.push(user);
+      }
+    }
+    // * appChatsManager.inviteToChannel reads messages.invitedUsers
+    // * (with .missing_invitees), not a bare Updates
+    return {
+      _: 'messages.invitedUsers',
+      updates: {_: 'updates', updates: [], users, chats: [channel], date: nowDate(), seq: 0},
+      missing_invitees: []
+    };
+  },
+
+  'channels.getFullChannel': async(params) => {
+    const chatId = channelIdFromInput(params?.channel);
+    const channel = chatId !== undefined ? await resolveChat(chatId) : undefined;
+    if(!channel || channel._ !== 'channel') {
+      throw badRequestError('CHANNEL_INVALID', 'Local mode: unknown channel');
+    }
+    const memberIds = await channelMemberIds(chatId);
+    const users: any[] = [];
+    for(const id of memberIds) {
+      const user = await resolveUser(id);
+      if(user) {
+        users.push(user);
+      }
+    }
+    const abouts = await readRegistry<string>('chatAbout');
+    const fullChat: any = {
+      _: 'channelFull',
+      pFlags: {can_view_participants: true},
+      id: chatId,
+      about: abouts[String(chatId)] || '',
+      participants_count: memberIds.length,
+      notify_settings: {_: 'peerNotifySettings'}
+    };
+    const wallPaper = await chatWallPaperFor(-chatId);
+    if(wallPaper) {
+      fullChat.chat_wallpaper = wallPaper;
+    }
+    return {_: 'messages.chatFull', full_chat: fullChat, chats: [channel], users};
+  },
+
+  'channels.getParticipants': async(params) => {
+    const chatId = channelIdFromInput(params?.channel);
+    const channel = chatId !== undefined ? await resolveChat(chatId) : undefined;
+    if(!channel || channel._ !== 'channel') {
+      throw badRequestError('CHANNEL_INVALID', 'Local mode: unknown channel');
+    }
+    const memberIds = await channelMemberIds(chatId);
+    const users: any[] = [];
+    const participants: any[] = [];
+    for(const id of memberIds) {
+      const user = await resolveUser(id);
+      if(user) {
+        users.push(user);
+      }
+      participants.push(id === LOCAL_SELF_USER_ID ? {
+        _: 'channelParticipantCreator',
+        pFlags: {},
+        user_id: id,
+        admin_rights: {
+          _: 'chatAdminRights',
+          pFlags: {
+            change_info: true,
+            post_messages: true,
+            edit_messages: true,
+            delete_messages: true,
+            invite_users: true,
+            pin_messages: true
+          }
+        },
+        rank: ''
+      } : {
+        _: 'channelParticipant',
+        pFlags: {},
+        user_id: id,
+        date: channel.date
+      });
+    }
+    return {_: 'channels.channelParticipants', count: participants.length, participants, users};
+  },
+
+  // * --- group profile editing (real-device defect 2026-12-02: created
+  // * groups could not be renamed or re-avatar'd — the handlers were
+  // * missing and the calls died as silent 400s) ---
+  'messages.editChatTitle': async(params) => {
+    const chat = await resolveChat(params?.chat_id);
+    if(!chat || chat._ !== 'chat') {
+      throw badRequestError('CHAT_ID_INVALID', 'Local mode: unknown chat');
+    }
+    chat.title = params?.title || chat.title;
+    (chat as any).version = ((chat as any).version || 0) + 1;
+    await LocalDb.put('chats', chat);
+
+    const peerId = -chat.id;
+    const message: any = {
+      _: 'messageService',
+      pFlags: {},
+      id: await nextMessageId(),
+      from_id: peerUserPeer(LOCAL_SELF_USER_ID),
+      peer_id: await outputPeer(peerId),
+      date: nowDate(),
+      action: {_: 'messageActionChatEditTitle', title: chat.title}
+    };
+    await saveLocalMessage(peerId, message, {});
+    const {users} = await datasetPeers();
+    return {
+      _: 'updates',
+      updates: [{_: 'updateNewMessage', message, pts: await nextPts(), pts_count: 1}],
+      users,
+      chats: [chat],
+      date: nowDate(),
+      seq: 0
+    };
+  },
+
+  'channels.editTitle': async(params) => {
+    const chatId = channelIdFromInput(params?.channel);
+    const channel = chatId !== undefined ? await resolveChat(chatId) : undefined;
+    if(!channel || channel._ !== 'channel') {
+      throw badRequestError('CHANNEL_INVALID', 'Local mode: unknown channel');
+    }
+    channel.title = params?.title || channel.title;
+    await LocalDb.put('chats', channel);
+    const {users} = await datasetPeers();
+    return {_: 'updates', updates: [], users, chats: [channel], date: nowDate(), seq: 0};
+  },
+
+  'messages.editChatPhoto': async(params) => {
+    const chat = await resolveChat(params?.chat_id);
+    if(!chat || chat._ !== 'chat') {
+      throw badRequestError('CHAT_ID_INVALID', 'Local mode: unknown chat');
+    }
+    const serviceMessage = await applyChatPhoto(chat.id, params?.photo);
+    const updated = await resolveChat(chat.id);
+    const {users} = await datasetPeers();
+    const updates: any[] = [];
+    if(serviceMessage) {
+      updates.push({_: 'updateNewMessage', message: serviceMessage, pts: await nextPts(), pts_count: 1});
+    }
+    return {_: 'updates', updates, users, chats: updated ? [updated] : [], date: nowDate(), seq: 0};
+  },
+
+  'channels.editPhoto': async(params) => {
+    const chatId = channelIdFromInput(params?.channel);
+    const channel = chatId !== undefined ? await resolveChat(chatId) : undefined;
+    if(!channel || channel._ !== 'channel') {
+      throw badRequestError('CHANNEL_INVALID', 'Local mode: unknown channel');
+    }
+    const serviceMessage = await applyChatPhoto(chatId, params?.photo);
+    const updated = await resolveChat(chatId);
+    const {users} = await datasetPeers();
+    const updates: any[] = [];
+    if(serviceMessage) {
+      updates.push({_: 'updateNewChannelMessage', message: serviceMessage, pts: await nextPts(), pts_count: 1});
+    }
+    return {_: 'updates', updates, users, chats: updated ? [updated] : [], date: nowDate(), seq: 0};
+  },
+
+  'messages.editChatAbout': async(params) => {
+    const peerId = inputPeerToPeerId(params?.peer);
+    if(peerId === undefined || peerId >= 0) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: editChatAbout without a group peer');
+    }
+    const about = params?.about || '';
+    await updateRegistry<string>('chatAbout', (entries) => {
+      entries[String(-peerId)] = about;
+    });
+    return {_: 'boolTrue'};
+  },
+
+  // * --- own profile photo through the native settings page (same
+  // * defect class as the group photo: it used to die as a silent 400) ---
+  'photos.uploadProfilePhoto': async(params) => {
+    await ensureSelfInDb();
+    const bytes = takeUploadedFile(params?.file);
+    const fileId = await putLocalFile(bytes, mimeFromName(params?.file?.name, 'image/jpeg'));
+    const dims = imageSizeFromBytes(bytes) || {width: 800, height: 600};
+    await registerPhoto(fileId, dims.width, dims.height);
+    await setPeerPhotoFile(LOCAL_SELF_USER_ID, fileId);
+    const photo = await buildPhotoObject(fileId);
+    const user = await resolveUser(LOCAL_SELF_USER_ID);
+    return {_: 'photos.photo', photo, users: user ? [user] : []};
+  },
+
+  // * --- stories (item 6, minimal scope: post from the assistant,
+  // * viewable on profiles; no story editor / viewer chrome) ---
+  'stories.getPeerStories': async(params) => {
+    const peerId = inputPeerToPeerId(params?.peer);
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: getPeerStories without a peer');
+    }
+    const records = await LocalDb.getStoriesByPeer(peerId);
+    const stories = records.map((record) => record.item).sort((a, b) => a.id - b.id);
+    const peerStories: any = {
+      _: 'peerStories',
+      pFlags: {},
+      peer: await outputPeer(peerId),
+      stories
+    };
+    if(stories.length) {
+      peerStories.max_read_id = stories[stories.length - 1].id;
+    }
+    const user = peerId > 0 ? await resolveUser(peerId) : undefined;
+    const chat = peerId < 0 ? await resolveChat(-peerId) : undefined;
+    return {
+      _: 'stories.peerStories',
+      stories: peerStories,
+      users: user ? [user] : [],
+      chats: chat ? [chat] : []
+    };
+  },
+
+  'stories.getStoriesByID': async(params) => {
+    const peerId = inputPeerToPeerId(params?.peer);
+    const records = peerId !== undefined ? await LocalDb.getStoriesByPeer(peerId) : [];
+    const ids = (params?.id || []).map(Number);
+    const stories = records.map((record) => record.item).filter((item) => ids.includes(item.id));
+    const user = peerId !== undefined && peerId > 0 ? await resolveUser(peerId) : undefined;
+    return {_: 'stories.stories', count: stories.length, stories, users: user ? [user] : [], chats: []};
+  },
+
+  'stories.getAllStories': async(params) => {
+    const dialogs = await LocalDb.getAll<LocalDialogRecord>('dialogs');
+    const peerIds = new Set<number>([LOCAL_SELF_USER_ID, ...dialogs.map((dialog) => dialog.peerId)]);
+    const peerStories: any[] = [];
+    for(const peerId of peerIds) {
+      const records = await LocalDb.getStoriesByPeer(peerId);
+      if(records.length) {
+        peerStories.push({
+          _: 'peerStories',
+          pFlags: {},
+          peer: await outputPeer(peerId),
+          stories: records.map((record) => record.item).sort((a, b) => a.id - b.id)
+        });
+      }
+    }
+    const {users, chats} = await datasetPeers();
+    return {_: 'stories.allStories', pFlags: {}, state: '', peer_stories: peerStories, users, chats};
+  },
+
+  'stories.getPeerMaxIDs': async(params) => {
+    const out: any[] = [];
+    for(const input of params?.peer || []) {
+      const peerId = inputPeerToPeerId(input);
+      if(peerId === undefined) {
+        continue;
+      }
+      const records = await LocalDb.getStoriesByPeer(peerId);
+      out.push({
+        _: 'peerStoriesMaxID',
+        peer: await outputPeer(peerId),
+        max_id: records.length ? Math.max(...records.map((record) => record.id)) : 0
+      });
+    }
+    return out;
+  },
+
+  'stories.readStories': async() => ({
+    _: 'updates', updates: [], users: [], chats: [], date: nowDate(), seq: 0
+  }),
+
+  'stories.deleteStories': async(params) => {
+    const peerId = inputPeerToPeerId(params?.peer);
+    const deleted: number[] = [];
+    if(peerId !== undefined) {
+      for(const id of params?.id || []) {
+        await LocalDb.delete('stories', LocalDb.storyKey(peerId, +id));
+        deleted.push(+id);
+      }
+    }
+    return deleted;
+  },
+
+  // * --- phase 3 pseudo-methods (assistant + sender switch + calls) ---
+  'localMode.setUserStatus': async(params) => {
+    const userId = params?.user_id !== undefined ? +params.user_id : LOCAL_SELF_USER_ID;
+    const user = await resolveUser(userId);
+    if(!user) {
+      throw badRequestError('USER_ID_INVALID', 'Local mode: setUserStatus for an unknown user');
+    }
+    user.status = buildUserStatus((params?.status_kind || 'online') as LocalUserStatusKind);
+    await LocalDb.put('users', user);
+    return user;
+  },
+
+  'localMode.setEmojiStatus': async(params) => {
+    const userId = params?.user_id !== undefined ? +params.user_id : LOCAL_SELF_USER_ID;
+    const user = await resolveUser(userId);
+    if(!user) {
+      throw badRequestError('USER_ID_INVALID', 'Local mode: setEmojiStatus for an unknown user');
+    }
+    if(params?.document_id) {
+      (user as any).emoji_status = {_: 'emojiStatus', document_id: +params.document_id};
+    } else {
+      delete (user as any).emoji_status;
+    }
+    await LocalDb.put('users', user);
+    return user;
+  },
+
+  'localMode.setBotToken': async(params) => {
+    await LocalDb.put('meta', {key: 'assistantSettings', botToken: params?.token || ''});
+    return true;
+  },
+
+  'localMode.getBotToken': async() => {
+    const record = await LocalDb.get<any>('meta', 'assistantSettings');
+    return {token: record?.botToken || ''};
+  },
+
+  /** One import channel for both pack kinds (assistant parse entry):
+   * addstickers -> kind 'stickers' (panel), addemoji -> kind 'emoji'
+   * (status icons + custom emoji). Files land in the local file store,
+   * so imported packs persist across restarts like the built-ins. */
+  'localMode.importPack': async(params) => {
+    const kind = params?.kind === 'emoji' ? 'emoji' : 'stickers';
+    const docIds: number[] = [];
+    for(const item of params?.items || []) {
+      const bytes: Uint8Array = item.bytes instanceof Uint8Array ? item.bytes : new Uint8Array(item.bytes || []);
+      const mime = item.mime || 'image/webp';
+      const fileId = await putLocalFile(bytes, mime);
+      await registerDocument({
+        fileId,
+        mime,
+        size: bytes.length,
+        width: item.width,
+        height: item.height,
+        alt: item.alt,
+        kind,
+        animated: mime === 'application/x-tgsticker',
+        setName: params?.name
+      });
+      docIds.push(fileId);
+    }
+    const title = params?.title || params?.name || '';
+    await updateRegistry<LocalStickerSetReg>('stickerSets', (entries) => {
+      entries[String(params?.name)] = {title, kind, docIds};
+    });
+    return {count: docIds.length, title};
+  },
+
+  'localMode.listEmojiIcons': async() => {
+    await ensureBuiltinSets();
+    const documents = await readRegistry<LocalDocumentReg>('documents');
+    return Object.entries(documents)
+      .filter(([, reg]) => reg.kind === 'emoji')
+      .map(([id, reg]) => ({document_id: +id, alt: reg.alt || ''}));
+  },
+
+  'localMode.getSenderSwitch': async(params) => {
+    const peerId = params?.peer_id !== undefined ? +params.peer_id : undefined;
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: getSenderSwitch without a peer');
+    }
+    const switched = await getSenderSwitch(peerId);
+    return {from_id: switched ? switched.fromId : 0};
+  },
+
+  'localMode.setSenderSwitch': async(params) => {
+    const peerId = params?.peer_id !== undefined ? +params.peer_id : undefined;
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: setSenderSwitch without a peer');
+    }
+    await setSenderSwitch(peerId, params?.from_id !== undefined ? +params.from_id : 0);
+    return true;
+  },
+
+  'localMode.getGroupMembers': async(params) => {
+    const peerId = params?.peer_id !== undefined ? +params.peer_id : undefined;
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: getGroupMembers without a peer');
+    }
+    let memberIds: number[] = [LOCAL_SELF_USER_ID];
+    if(peerId < 0) {
+      const chat = await resolveChat(-peerId);
+      if(chat?._ === 'channel') {
+        memberIds = await channelMemberIds(-peerId);
+      } else {
+        const records = await LocalDb.getMessagesByPeer(peerId);
+        const create = records.map((record) => record.message)
+          .find((message: any) => message?._ === 'messageService' && message?.action?._ === 'messageActionChatCreate');
+        for(const id of (create as any)?.action?.users || []) {
+          if(!memberIds.includes(id)) {
+            memberIds.push(id);
+          }
+        }
+      }
+    } else if(peerId > 0) {
+      memberIds = [LOCAL_SELF_USER_ID, peerId];
+    }
+    const users: any[] = [];
+    for(const id of memberIds) {
+      const user = await resolveUser(id);
+      if(user) {
+        users.push(user);
+      }
+    }
+    return users;
+  },
+
+  /** Simulated call (item 5): the call popup lives in the UI layer;
+   * when it ends it drops this service message into the chat, which is
+   * also what the phone-calls search filter matches on. */
+  'localMode.addCallRecord': async(params) => {
+    const peerId = params?.peer_id !== undefined ? +params.peer_id : undefined;
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: addCallRecord without a peer');
+    }
+    const id = await nextMessageId();
+    const message: any = {
+      _: 'messageService',
+      pFlags: {},
+      id,
+      from_id: peerUserPeer(LOCAL_SELF_USER_ID),
+      peer_id: await outputPeer(peerId),
+      date: nowDate(),
+      action: {
+        _: 'messageActionPhoneCall',
+        pFlags: params?.video ? {video: true} : {},
+        call_id: nowDate() * 1000 + (id % 1000),
+        duration: params?.duration || 0,
+        reason: {_: 'phoneCallDiscardReasonHangup'}
+      }
+    };
+    return dispatchInjectedMessage(peerId, message, false);
+  },
+
+  'localMode.postStory': async(params) => {
+    await ensureSelfInDb();
+    const bytes: Uint8Array = params?.photo?.bytes instanceof Uint8Array ?
+      params.photo.bytes : new Uint8Array(params?.photo?.bytes || []);
+    const fileId = await putLocalFile(bytes, params?.photo?.mime || 'image/jpeg');
+    const dims = imageSizeFromBytes(bytes) || {width: 800, height: 600};
+    await registerPhoto(fileId, dims.width, dims.height);
+    const photo = await buildPhotoObject(fileId);
+
+    const existing = await LocalDb.getStoriesByPeer(LOCAL_SELF_USER_ID);
+    const id = existing.length ? Math.max(...existing.map((record) => record.id)) + 1 : 1;
+    const item: any = {
+      _: 'storyItem',
+      pFlags: {},
+      id,
+      date: nowDate(),
+      expire_date: nowDate() + 86400,
+      media: {_: 'messageMediaPhoto', pFlags: {}, photo}
+    };
+    await LocalDb.put('stories', {
+      key: LocalDb.storyKey(LOCAL_SELF_USER_ID, id),
+      peerId: LOCAL_SELF_USER_ID,
+      id,
+      item
+    });
+    return item;
+  }
+};
+
+Object.assign(handlers, phase3Handlers, phase3Handlers2);
+
+
+// * --- deletion (real-device defect 2026-12-02: "Delete this chat"
+// * closed its confirmation popup and changed nothing — every method
+// * below was unhandled and died as a silent 400) ---
+// * The local dataset is the only copy there is, so the confirmation's
+// * "also delete for the other side" (revoke) is accepted and simply
+// * deletes the one local copy, exactly as the user confirmed.
+async function deletePeerMessages(
+  peerId: number,
+  options?: {maxId?: number, minDate?: number, maxDate?: number}
+): Promise<number> {
+  const records = await LocalDb.getMessagesByPeer(peerId);
+  let count = 0;
+  for(const record of records) {
+    const message = record.message;
+    if(options?.maxId && message.id > options.maxId) continue;
+    if(options?.minDate && message.date < options.minDate) continue;
+    if(options?.maxDate && message.date > options.maxDate) continue;
+    await LocalDb.delete('messages', record.key);
+    count++;
+  }
+  return count;
+}
+
+async function deletePeerDialogAndStories(peerId: number): Promise<void> {
+  await LocalDb.delete('dialogs', peerId);
+  const stories = await LocalDb.getStoriesByPeer(peerId);
+  for(const record of stories) {
+    await LocalDb.delete('stories', record.key);
+  }
+}
+
+/** After a partial or full clear, point the dialog at its newest
+ * surviving message (or reset it to the fresh-contact shape). */
+async function retopPeerDialog(peerId: number): Promise<void> {
+  const record = await LocalDb.get<LocalDialogRecord>('dialogs', peerId);
+  if(!record) {
+    return;
+  }
+  const remaining = await LocalDb.getMessagesByPeer(peerId);
+  if(remaining.length) {
+    const top = remaining.map((entry) => entry.message).sort((a, b) => b.id - a.id)[0];
+    record.topMessageId = top.id;
+    record.date = top.date;
+  } else {
+    record.topMessageId = 0;
+  }
+  record.unreadCount = 0;
+  await LocalDb.put('dialogs', record);
+}
+
+const phase3Handlers3: {[method: string]: LocalHandler} = {
+  // * private + basic-group delete / clear (the recorded flow):
+  // * showDeleteDialogPopup -> flushHistory -> doFlushHistory lands
+  // * here for every non-channel peer, with just_clear distinguishing
+  // * "clear history" (dialog stays) from "delete chat" (dialog goes)
+  'messages.deleteHistory': async(params) => {
+    const peerId = inputPeerToPeerId(params?.peer);
+    if(peerId === undefined) {
+      throw badRequestError('PEER_ID_INVALID', 'Local mode: deleteHistory without a peer');
+    }
+
+    const partly = !!(params?.min_date || params?.max_date);
+    const count = await deletePeerMessages(peerId, {
+      maxId: params?.max_id || undefined,
+      minDate: params?.min_date || undefined,
+      maxDate: params?.max_date || undefined
+    });
+
+    if(params?.just_clear || partly) {
+      await retopPeerDialog(peerId);
+    } else {
+      await deletePeerDialogAndStories(peerId);
+    }
+
+    // * offset 0 ends doFlushHistory's recursion; pts_count 0 keeps the
+    // * pts machine untouched (processResult only echoes the pts)
+    return {
+      _: 'messages.affectedHistory',
+      pts: await currentPts(),
+      pts_count: 0,
+      count,
+      offset: 0
+    };
+  },
+
+  // * channel clear (flushHistory's channel shortcut) — also the flush
+  // * step after leaving a channel; a channel keeps its creation
+  // * service message through a clear, like the real server
+  'channels.deleteHistory': async(params) => {
+    const chatId = channelIdFromInput(params?.channel);
+    if(chatId === undefined) {
+      throw badRequestError('CHANNEL_INVALID', 'Local mode: channels.deleteHistory without a channel');
+    }
+    const peerId = -chatId;
+    const maxId = params?.max_id || 0;
+    const records = await LocalDb.getMessagesByPeer(peerId);
+    const deletedIds: number[] = [];
+    for(const record of records) {
+      if(maxId && record.message.id > maxId) continue;
+      if(record.message?._ === 'messageService' && record.message?.action?._ === 'messageActionChannelCreate') continue;
+      await LocalDb.delete('messages', record.key);
+      deletedIds.push(record.message.id);
+    }
+    await retopPeerDialog(peerId);
+
+    const {users, chats} = await datasetPeers();
+    return {
+      _: 'updates',
+      updates: deletedIds.length ? [{
+        _: 'updateDeleteChannelMessages',
+        channel_id: chatId,
+        messages: deletedIds,
+        pts: await nextPts(),
+        pts_count: 1
+      }] : [],
+      users,
+      chats,
+      date: nowDate(),
+      seq: 0
+    };
+  },
+
+  // * leaving a channel/supergroup: out of the member list and out of
+  // * the dialog list; the messages go with the flush step that the
+  // * delete popup runs right after (channels.deleteHistory above)
+  'channels.leaveChannel': async(params) => {
+    const chatId = channelIdFromInput(params?.channel);
+    const channel = chatId !== undefined ? await resolveChat(chatId) : undefined;
+    if(!channel || channel._ !== 'channel') {
+      throw badRequestError('CHANNEL_INVALID', 'Local mode: unknown channel');
+    }
+    await updateRegistry<number[]>('channelMembers', (entries) => {
+      const current = entries[String(chatId)] || [LOCAL_SELF_USER_ID];
+      entries[String(chatId)] = current.filter((id) => id !== LOCAL_SELF_USER_ID);
+    });
+    await LocalDb.delete('dialogs', -chatId);
+
+    const {users} = await datasetPeers();
+    return {
+      _: 'updates',
+      updates: [{
+        _: 'updateChannelParticipant',
+        channel_id: chatId,
+        date: nowDate(),
+        actor_id: LOCAL_SELF_USER_ID,
+        user_id: LOCAL_SELF_USER_ID,
+        pFlags: {left: true},
+        qts: 0
+      }],
+      users,
+      chats: [channel],
+      date: nowDate(),
+      seq: 0
+    };
+  },
+
+  // * deleting a channel/supergroup for everyone (creator path in the
+  // * delete popup): the chat record itself goes, with everything in it
+  'channels.deleteChannel': async(params) => {
+    const chatId = channelIdFromInput(params?.channel);
+    const channel = chatId !== undefined ? await resolveChat(chatId) : undefined;
+    if(!channel || channel._ !== 'channel') {
+      throw badRequestError('CHANNEL_INVALID', 'Local mode: unknown channel');
+    }
+    await deletePeerMessages(-chatId);
+    await deletePeerDialogAndStories(-chatId);
+    await LocalDb.delete('chats', chatId);
+    await updateRegistry<number[]>('channelMembers', (entries) => {
+      delete entries[String(chatId)];
+    });
+    return {_: 'updates', updates: [], users: [], chats: [], date: nowDate(), seq: 0};
+  },
+
+  // * leaving a basic group runs through deleteChatUser(self); the
+  // * delete popup's flush step clears the messages afterwards.
+  // * Removing ANOTHER member is answered with the same update but is
+  // * not representable in the local roster (basic-group membership
+  // * derives from the creation message) — see the report.
+  'messages.deleteChatUser': async(params) => {
+    const chat = await resolveChat(params?.chat_id);
+    if(!chat || chat._ !== 'chat') {
+      throw badRequestError('CHAT_ID_INVALID', 'Local mode: unknown chat');
+    }
+    const userId = inputUserToId(params?.user_id);
+    if(userId === LOCAL_SELF_USER_ID) {
+      await LocalDb.delete('dialogs', -chat.id);
+    }
+    const {users} = await datasetPeers();
+    return {
+      _: 'updates',
+      updates: [{
+        _: 'updateChatParticipantDelete',
+        chat_id: chat.id,
+        user_id: userId
+      }],
+      users,
+      chats: [chat],
+      date: nowDate(),
+      seq: 0
+    };
+  },
+
+  // * deleting a basic group for everyone (creator path)
+  'messages.deleteChat': async(params) => {
+    const chat = await resolveChat(params?.chat_id);
+    if(!chat || chat._ !== 'chat') {
+      throw badRequestError('CHAT_ID_INVALID', 'Local mode: unknown chat');
+    }
+    await deletePeerMessages(-chat.id);
+    await deletePeerDialogAndStories(-chat.id);
+    await LocalDb.delete('chats', chat.id);
+    return {_: 'boolTrue'};
+  },
+
+  // * address-book deletion: only the contact flag goes — the user
+  // * record and any chat with them stay, exactly like the real client
+  'contacts.deleteContacts': async(params) => {
+    const contactIds = await ensureContactIds();
+    let changed = false;
+    for(const input of params?.id || []) {
+      const id = inputUserToId(input);
+      if(id !== undefined && contactIds.delete(id)) {
+        changed = true;
+      }
+    }
+    if(changed) {
+      persistContactIds();
+    }
+    return {_: 'updates', updates: [], users: [], chats: [], date: nowDate(), seq: 0};
+  }
+};
+
+Object.assign(handlers, phase3Handlers3);

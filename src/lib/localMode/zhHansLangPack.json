@@ -16726,6 +16726,161 @@
    "_": "langPackString",
    "key": "LocalMode.ReplyMessage",
    "value": "以对方身份发送的消息"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.SwitchSender",
+   "value": "切换发话人"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.SpeakingAs",
+   "value": "当前以 %s 身份发消息"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.SwitchBack",
+   "value": "切回"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.Myself",
+   "value": "我自己"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.CountryCode",
+   "value": "国家区号"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.PhoneNumber",
+   "value": "号码"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.Presence",
+   "value": "在线状态"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.PresenceOnline",
+   "value": "在线"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.PresenceOffline",
+   "value": "离线"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.PresenceRecently",
+   "value": "最近在线"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.StatusIcon",
+   "value": "状态图标"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.ClearIcon",
+   "value": "无图标"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.BotToken",
+   "value": "Bot 令牌（用于解析图标包）"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.BotTokenHint",
+   "value": "粘贴 @BotFather 给的令牌，只保存在本机。"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.PackLink",
+   "value": "包链接（addstickers / addemoji）"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.PackImport",
+   "value": "解析并导入"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.PackImported",
+   "value": "包已导入"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.NeedBotToken",
+   "value": "请先填写并保存 Bot 令牌，再粘贴包链接。"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.PostStory",
+   "value": "发一条动态（照片）"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.StoryPosted",
+   "value": "动态已发布"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.CallSettings",
+   "value": "通话设置"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.CallVoice",
+   "value": "语音通话"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.CallVideo",
+   "value": "视频通话"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.CallDuration",
+   "value": "通话时长（秒）"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.CallStart",
+   "value": "开始通话"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.CallEnd",
+   "value": "挂断"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.Calling",
+   "value": "正在呼叫…"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.CreateAsSupergroup",
+   "value": "建为超级群（成员可以发言）"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.AttachPhoto",
+   "value": "图片"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.AttachFile",
+   "value": "文件"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.AttachVoice",
+   "value": "语音"
   }
  ]
 }

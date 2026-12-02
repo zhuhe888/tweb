@@ -55,6 +55,7 @@ import {hotReloadGuard} from '@lib/solidjs/hotReloadGuardProvider';
 import {NULL_PEER_ID} from '@appManagers/constants';
 import {LOCAL_SELF_USER_ID} from '@lib/localMode/constants';
 import {updateLocalSeedSlot} from '@lib/localMode/seed';
+import {buildPackImportFromFolder} from '@lib/localMode/packFolder';
 
 type PickedPhoto = {bytes: ArrayBuffer, mime: string};
 
@@ -119,6 +120,28 @@ function pickAnyFile(accept: string, onPicked: (file: File) => void) {
     const file = input.files?.[0];
     if(file) {
       onPicked(file);
+    }
+  });
+  input.click();
+}
+
+/** fix6: folder picker for the offline pack import — same one-shot
+ * discipline as pickAnyFile. webkitdirectory hands over the whole
+ * folder (manifest.json + sticker files); the callback receives every
+ * file with its bare name. */
+function pickPackFolder(onPicked: (files: File[]) => void) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.setAttribute('webkitdirectory', '');
+  let fired = false;
+  input.addEventListener('change', () => {
+    if(fired) {
+      return;
+    }
+    fired = true;
+    const files = input.files ? [...input.files] : [];
+    if(files.length) {
+      onPicked(files);
     }
   });
   input.click();
@@ -414,6 +437,7 @@ export default function showLocalAssistantPopup(): void {
     const [currentIcon, setCurrentIcon] = createSignal<number | undefined>(undefined);
     let tokenSaveBtn!: HTMLButtonElement;
     let packImportBtn!: HTMLButtonElement;
+    let packImportFolderBtn!: HTMLButtonElement;
 
     const refreshIcons = async() => {
       const list = await managers.appUsersManager.localModeListEmojiIcons().catch(() => []);
@@ -493,6 +517,31 @@ export default function showLocalAssistantPopup(): void {
       packImportBtn.disabled = false;
     };
 
+    // * fix6: offline pack import — the same payload the online path
+    // * builds after its fetch round, assembled from a local pack
+    // * folder (manifest.json + sticker files) by the shared
+    // * buildPackImportFromFolder, and handed to the SAME
+    // * localModeImportPack storage path, so the pack lists, applies
+    // * and persists exactly like an online one. Validation errors
+    // * carry Chinese messages and are toasted verbatim.
+    const onImportPackFolder = () => {
+      pickPackFolder(async(files) => {
+        packImportFolderBtn.disabled = true;
+        try {
+          const payload = await buildPackImportFromFolder(files.map((file) => ({
+            name: file.name,
+            getBytes: () => file.arrayBuffer()
+          })));
+          await managers.appUsersManager.localModeImportPack(payload);
+          toastNew({langPackKey: 'LocalMode.PackImported'});
+          await refreshIcons();
+        } catch(err) {
+          toastNew({text: String((err as Error)?.message || err)});
+        }
+        packImportFolderBtn.disabled = false;
+      });
+    };
+
     const onPickIcon = async(documentId: number | undefined) => {
       const targetUserId = iconTarget() === 'peer' && openPeerId() > 0 ?
         openPeerId() : LOCAL_SELF_USER_ID;
@@ -532,6 +581,7 @@ export default function showLocalAssistantPopup(): void {
       attachClickEvent(saveBtn, onSaveProfile, {listenerSetter});
       attachClickEvent(tokenSaveBtn, onSaveToken, {listenerSetter});
       attachClickEvent(packImportBtn, onImportPack, {listenerSetter});
+      attachClickEvent(packImportFolderBtn, onImportPackFolder, {listenerSetter});
       attachClickEvent(storyBtn, onPostStory, {listenerSetter});
 
       attachClickEvent(replyPhotoBtn, () => {
@@ -762,6 +812,7 @@ export default function showLocalAssistantPopup(): void {
         <button ref={tokenSaveBtn} class="btn-primary btn-transparent local-mode-action">{i18n('Save')}</button>
         {packLinkField.container}
         <button ref={packImportBtn} class="btn-primary btn-color-primary local-mode-action">{i18n('LocalMode.PackImport')}</button>
+        <button ref={packImportFolderBtn} class="btn-primary btn-transparent local-mode-action">{i18n('LocalMode.PackImportFolder')}</button>
         <div class="local-mode-icon-target-row">
           <button
             class={`btn-primary ${iconTarget() === 'self' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`}

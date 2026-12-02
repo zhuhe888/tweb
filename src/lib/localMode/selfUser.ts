@@ -196,9 +196,25 @@ export type LocalChannelOptions = {
  * shapes). Field basis: Chat.channel in layer.d.ts — non-optional are
  * `_`, `pFlags`, `id`, `title`, `photo`, `date`, `access_hash` is
  * optional in the type but the channel input builders read it, so it is
- * always present (0 — the local layer never checks it). `creator` marks
+ * always present — and (fix4) NON-ZERO: appChatsManager.getChannelInput
+ * treats a 0/missing hash as "no input possible" and returns
+ * inputChannelEmpty, which silently broke every channel-scoped action
+ * (delete / leave / edit / per-message delete) in twtest9. `creator` marks
  * the local user as owner, which is what unlocks posting in a broadcast
  * channel and admin actions in a supergroup in the native UI. */
+/* Deterministic non-zero access hash for a local channel (fix4).
+ * appChatsManager.getChannelInput refuses to build an InputChannel for a
+ * chat whose access_hash is missing or 0 — it returns inputChannelEmpty
+ * instead, and every channel-scoped method (deleteChannel, leaveChannel,
+ * channels.deleteMessages, editTitle, editPhoto, inviteToChannel, ...)
+ * then reaches the local handlers with no channel_id at all and fails.
+ * The hash is derived from the id alone so stored channels created before
+ * this fix can be healed on read (see resolveChat / datasetPeers in
+ * localApi.ts) without a migration. */
+export function channelAccessHash(id: number): number {
+  return 1500000000 + (Math.abs(Math.trunc(id)) % 500000000);
+}
+
 export function buildLocalChannel(options: LocalChannelOptions): Chat.channel {
   const pFlags: Chat.channel['pFlags'] = {
     creator: true
@@ -209,7 +225,7 @@ export function buildLocalChannel(options: LocalChannelOptions): Chat.channel {
     pFlags.broadcast = true;
   }
 
-  return {
+  const channel = {
     _: 'channel',
     pFlags,
     id: options.id,
@@ -223,7 +239,17 @@ export function buildLocalChannel(options: LocalChannelOptions): Chat.channel {
       _: 'chatPhotoEmpty'
     },
     date: tsNow(true),
-    access_hash: 0 as any,
+    // * non-zero (fix4): a 0 here makes getChannelInput collapse every
+    // * channel input to inputChannelEmpty — see channelAccessHash above
+    access_hash: channelAccessHash(options.id) as any,
     participants_count: 1
-  };
+  } as Chat.channel;
+
+  // * channels carry a pts sequence: apiUpdatesManager.addChannelState
+  // * throws "Add channel state without pts" for a channel record
+  // * without one, which kept created channels out of the live dialog
+  // * pipeline (fix4). saveLocalMessage bumps it per channel message.
+  // * (not in the Chat.channel type — the updates manager reads it raw)
+  (channel as any).pts = 1;
+  return channel;
 }

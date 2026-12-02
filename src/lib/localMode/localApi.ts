@@ -155,7 +155,7 @@ import {
   LocalMessageRecord,
   LocalStoryRecord
 } from '@lib/localMode/localDb';
-import {buildLocalChannel, buildLocalChat, buildLocalUser, buildSelfUser, buildUserFull, buildUserStatus, LocalUserStatusKind} from '@lib/localMode/selfUser';
+import {buildLocalChannel, buildLocalChat, buildLocalUser, buildSelfUser, buildUserFull, buildUserStatus, channelAccessHash, LocalUserStatusKind} from '@lib/localMode/selfUser';
 import {BUILTIN_EMOJI_ASSETS} from '@lib/localMode/builtinEmoji';
 import {BUILTIN_STICKER_SET} from '@lib/localMode/builtinStickers';
 import {SEED_PACKS} from '@lib/localMode/seedPacks';
@@ -422,9 +422,36 @@ async function resolveUser(id: number | undefined): Promise<User.user | undefine
   return id === LOCAL_SELF_USER_ID ? buildSelfUser() : undefined;
 }
 
+/** Heal a stored channel record in place (fix4): channels created before
+ * the access_hash / pts fix carry access_hash 0 (which collapses every
+ * InputChannel to inputChannelEmpty in appChatsManager.getChannelInput)
+ * and no pts (which makes apiUpdatesManager.addChannelState throw).
+ * Both fields are derived deterministically from the id, so healing on
+ * read is exact — no migration pass needed. Returns true when the record
+ * changed and should be persisted. */
+function healLocalChannel(chat: any): boolean {
+  if(!chat || chat._ !== 'channel') {
+    return false;
+  }
+  let dirty = false;
+  if(!chat.access_hash) {
+    chat.access_hash = channelAccessHash(chat.id);
+    dirty = true;
+  }
+  if(!chat.pts) {
+    chat.pts = 1;
+    dirty = true;
+  }
+  return dirty;
+}
+
 async function resolveChat(id: number | undefined): Promise<Chat.chat | Chat.channel | undefined> {
   if(id === undefined) return undefined;
-  return LocalDb.get<any>('chats', id);
+  const chat = await LocalDb.get<any>('chats', id);
+  if(healLocalChannel(chat)) {
+    await LocalDb.put('chats', chat).catch(() => {});
+  }
+  return chat;
 }
 
 /** All dataset peers; the local dataset is small by construction, and
@@ -435,6 +462,11 @@ async function datasetPeers(): Promise<{users: User.user[], chats: any[]}> {
     LocalDb.getAll<User.user>('users'),
     LocalDb.getAll<any>('chats')
   ]);
+  // * in-memory heal is enough here: every response rebuilds the objects,
+  // * and resolveChat persists the fix on the record itself (fix4)
+  for(const chat of chats) {
+    healLocalChannel(chat);
+  }
   return {users, chats};
 }
 
@@ -518,6 +550,18 @@ async function saveLocalMessage(
     record.randomId = options.randomId;
   }
   await LocalDb.put('messages', record);
+
+  // * channel messages advance the channel's pts sequence (fix4): the
+  // * updates manager tracks per-channel state by pts and throws for a
+  // * channel that has none; createChannel's updateNewChannelMessage
+  // * reports the value after this bump
+  if(peerId < 0) {
+    const chat = await resolveChat(-peerId);
+    if(chat && chat._ === 'channel') {
+      (chat as any).pts = ((chat as any).pts || 1) + 1;
+      await LocalDb.put('chats', chat);
+    }
+  }
 
   const dialog: LocalDialogRecord = {
     peerId,
@@ -2237,7 +2281,24 @@ function base64ToBytes(base64: string): Uint8Array {
 // * --- built-in + seeded packs ---
 // * Seeding is idempotent: the registries persist, and a seeded flag in
 // * the meta store keeps restarts from duplicating documents.
-async function ensureBuiltinSets(): Promise<void> {
+// * single-flight (fix4): several first-run flows call this concurrently
+// * (getAllStickers, getStickerSet, the emoji panel), and the seeded flag
+// * is only written at the very end — without the guard each caller
+// * re-registers the same packs, minting duplicate file ids for identical
+// * bytes (twtest9 saw the seed files registered three apiece)
+let builtinSetsPromise: Promise<void> | undefined;
+
+function ensureBuiltinSets(): Promise<void> {
+  if(!builtinSetsPromise) {
+    builtinSetsPromise = ensureBuiltinSetsInner().catch((err) => {
+      builtinSetsPromise = undefined;
+      throw err;
+    });
+  }
+  return builtinSetsPromise;
+}
+
+async function ensureBuiltinSetsInner(): Promise<void> {
   const flag = await LocalDb.get<any>('meta', 'builtinSetsSeeded');
   if(flag?.done) {
     return;
@@ -2612,12 +2673,18 @@ function buildWallPaperObject(def: typeof LOCAL_WALLPAPERS[number]): any {
   if(def.rotation !== undefined) {
     settings.rotation = def.rotation;
   }
+  // * fix4: these are pure gradient backgrounds, so the object must be
+  // * wallPaperNoFile. The old wallPaper shape carried a slug but no
+  // * document: chatBackground's getWallPaperUrl only treats a wallpaper
+  // * as color-only when it has colors AND no slug, so the preview tried
+  // * to download a pattern document that does not exist and rendered
+  // * blank; appThemesManager.saveWallPaper also calls saveDoc on
+  // * wallPaper.document (undefined) for the non-NoFile shape. NoFile
+  // * objects carry no slug field — the defs keep theirs for lookup.
   return {
-    _: 'wallPaper',
+    _: 'wallPaperNoFile',
     pFlags: {default: true},
     id: def.id,
-    access_hash: 0,
-    slug: def.slug,
     settings
   };
 }
@@ -2634,7 +2701,13 @@ function findLocalWallPaper(input: any): any | undefined {
 
 async function chatWallPaperFor(peerId: number): Promise<any | undefined> {
   const entries = await readRegistry<any>('chatWallPapers');
-  return entries[String(peerId)];
+  const stored = entries[String(peerId)];
+  if(stored && stored._ === 'wallPaper') {
+    // * pre-fix4 records hold the old document-less wallPaper shape;
+    // * rebuild the same id as wallPaperNoFile (fix4, see above)
+    return findLocalWallPaper({id: stored.id});
+  }
+  return stored;
 }
 
 
@@ -2956,7 +3029,11 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
     if(!wallPaper) {
       throw badRequestError('WALLPAPER_INVALID', 'Local mode: unknown wallpaper');
     }
-    return {_: 'account.wallPaper', wallpapers: [wallPaper], users: []};
+    // * layer 233 declares this method's result as WallPaper itself —
+    // * appThemesManager.getWallPaper passes the invoke result straight
+    // * to saveWallPaper. The old account.wallPaper wrapper made the
+    // * manager save a wrapper object with no settings (fix4).
+    return wallPaper;
   },
 
   'messages.setChatWallPaper': async(params) => {
@@ -3086,8 +3163,30 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
     };
     await saveLocalMessage(peerId, message, {});
 
+    // * fix4: the empty updates list was why a created supergroup/channel
+    // * never appeared in the open session's dialog list (it only showed
+    // * after a reload, from getDialogs). appChatsManager.createChannel
+    // * materializes the conversation from the result's updates via
+    // * processUpdateMessage — a channel needs its creation service
+    // * message delivered as updateNewChannelMessage, the same shape the
+    // * real server sends (messages.createChat works without this
+    // * because its invitedUsers wrapper carries an updateNewMessage).
+    const fresh = await resolveChat(channel.id);
+    const pts = (fresh as any)?.pts || (channel as any).pts || 1;
     const {users} = await datasetPeers();
-    return {_: 'updates', updates: [], users, chats: [channel], date: nowDate(), seq: 0};
+    return {
+      _: 'updates',
+      updates: [{
+        _: 'updateNewChannelMessage',
+        message,
+        pts,
+        pts_count: 1
+      }],
+      users,
+      chats: [fresh || channel],
+      date: nowDate(),
+      seq: 0
+    };
   },
 
   'channels.inviteToChannel': async(params) => {
@@ -3523,7 +3622,11 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
     const id = await nextMessageId();
     const message: any = {
       _: 'messageService',
-      pFlags: {},
+      // * out: the local user placed the call (the popup only ever dials
+      // * out). Without it the bubble rendered as outgoing (it derives
+      // * direction from from_id) while the call log and the history
+      // * list read pFlags.out and showed an incoming call (fix4)
+      pFlags: {out: true},
       id,
       from_id: peerUserPeer(LOCAL_SELF_USER_ID),
       peer_id: await outputPeer(peerId),
@@ -3850,7 +3953,33 @@ const phase3Handlers3: {[method: string]: LocalHandler} = {
     }
     const userId = inputUserToId(params?.user_id);
     if(userId === LOCAL_SELF_USER_ID) {
-      await LocalDb.delete('dialogs', -chat.id);
+      // * fix4: the group's "Delete" action in the chat menu reaches
+      // * leaveChat (flush = false) unless the "delete for everyone"
+      // * checkbox is ticked, and leaveChat lands here. In local mode
+      // * the basic group's only real member is the local user (every
+      // * other "member" is a dataset contact with no copy of the
+      // * group), so leaving and disbanding are the same operation:
+      // * twtest9 item 16 failed because this handler deleted only the
+      // * dialog record and left the chat + all messages behind. Do the
+      // * full delete messages.deleteChat does, and answer with a
+      // * chatForbidden stand-in so the live session swaps the cached
+      // * chat the same way a server leave does.
+      await deletePeerMessages(-chat.id);
+      await deletePeerDialogAndStories(-chat.id);
+      await LocalDb.delete('chats', chat.id);
+      const {users} = await datasetPeers();
+      return {
+        _: 'updates',
+        updates: [{
+          _: 'updateChatParticipantDelete',
+          chat_id: chat.id,
+          user_id: userId
+        }],
+        users,
+        chats: [{_: 'chatForbidden', id: chat.id, title: chat.title}],
+        date: nowDate(),
+        seq: 0
+      };
     }
     const {users} = await datasetPeers();
     return {
@@ -3898,3 +4027,189 @@ const phase3Handlers3: {[method: string]: LocalHandler} = {
 };
 
 Object.assign(handlers, phase3Handlers3);
+
+
+// * ======================================================================
+// * fix4 (2026-12-02, twtest9 FAIL round): the methods the acceptance run
+// * found unimplemented. Each one blocked a whole UI surface behind a
+// * rejected promise — the local red line still holds (plain 400 only),
+// * and these handlers exist so the calls never fail at all.
+// * ======================================================================
+
+/** Emoji groups for the emoji panel's custom-emoji section: one group
+ * per local emoji pack, icon = the pack's first document, emoticons =
+ * the pack's emoji chars. All four group flavours share the source —
+ * locally there is one emoji catalogue, split by purpose on the server
+ * only. appEmojiManager.processResult resolves each group's
+ * icon_emoji_id through messages.getCustomEmojiDocuments (implemented),
+ * and appends its own premium group whose icon id is unknown locally —
+ * it resolves to undefined there and the group simply renders iconless. */
+async function buildLocalEmojiGroups(): Promise<any[]> {
+  await ensureBuiltinSets();
+  const [sets, documents] = await Promise.all([
+    readRegistry<LocalStickerSetReg>('stickerSets'),
+    readRegistry<LocalDocumentReg>('documents')
+  ]);
+  const groups: any[] = [];
+  for(const reg of Object.values(sets)) {
+    if(reg.kind !== 'emoji' || !reg.docIds.length) {
+      continue;
+    }
+    const emoticons = reg.docIds
+      .map((id) => documents[String(id)]?.alt)
+      .filter((alt): alt is string => !!alt);
+    groups.push({
+      _: 'emojiGroup',
+      title: reg.title,
+      icon_emoji_id: String(reg.docIds[0]),
+      emoticons
+    });
+  }
+  return groups;
+}
+
+function localEmojiGroupsResult(groups: any[]): any {
+  return {_: 'messages.emojiGroups', hash: 0, groups};
+}
+
+/** The quick-reaction catalogue as plain reactionEmoji objects — the
+ * same emoticons messages.getAvailableReactions backs with the built-in
+ * emoji documents. */
+const LOCAL_TOP_REACTION_EMOTICONS = ['👍', '❤️', '🔥', '🎉', '😂', '⭐', '💎', '👑', '🚀', '🐸'];
+
+function localReactionsResult(emoticons: string[]): any {
+  return {
+    _: 'messages.reactions',
+    hash: 0,
+    reactions: emoticons.map((emoticon) => ({_: 'reactionEmoji', emoticon}))
+  };
+}
+
+/** Rough per-filter message count for messages.getSearchCounters (the
+ * profile page's media tabs). Best-effort by media kind; unknown filters
+ * count the whole conversation, which keeps every tab openable. */
+function countMessageForFilter(message: any, filterType: string): boolean {
+  const media = message?.media;
+  const document = media?._ === 'messageMediaDocument' ? media.document : undefined;
+  const attributes: any[] = document?.attributes || [];
+  switch(filterType) {
+    case 'inputMessagesFilterEmpty':
+      return true;
+    case 'inputMessagesFilterPhotos':
+      return media?._ === 'messageMediaPhoto';
+    case 'inputMessagesFilterDocument':
+      return !!document;
+    case 'inputMessagesFilterVoice':
+      return attributes.some((attr) => attr._ === 'documentAttributeAudio' && attr.pFlags?.voice);
+    case 'inputMessagesFilterMusic':
+      return attributes.some((attr) => attr._ === 'documentAttributeAudio' && !attr.pFlags?.voice);
+    case 'inputMessagesFilterVideo':
+    case 'inputMessagesFilterRoundVideo':
+      return attributes.some((attr) => attr._ === 'documentAttributeVideo');
+    case 'inputMessagesFilterGif':
+      return attributes.some((attr) => attr._ === 'documentAttributeAnimated');
+    case 'inputMessagesFilterUrl':
+      return /https?:\/\//.test(message?.message || '') ||
+        (message?.entities || []).some((entity: any) => entity._ === 'messageEntityUrl' || entity._ === 'messageEntityTextUrl');
+    case 'inputMessagesFilterPinned':
+      return !!message?.pFlags?.pinned;
+    case 'inputMessagesFilterPhotoVideo':
+      return media?._ === 'messageMediaPhoto' ||
+        attributes.some((attr) => attr._ === 'documentAttributeVideo');
+    default:
+      return true;
+  }
+}
+
+const phase3Handlers4: {[method: string]: LocalHandler} = {
+  // * --- attach menu (item 1): the composer's paperclip menu is gated
+  // * on appAttachMenuBotsManager, whose processResult reads .bots and
+  // * .users off messages.attachMenuBots. Local mode has no attach-menu
+  // * bots; the empty list lets the menu open with its built-in items
+  // * (photo / file / audio ...), which is all the local flows need.
+  'messages.getAttachMenuBots': async() => ({
+    _: 'messages.attachMenuBots',
+    hash: 0,
+    bots: [],
+    users: []
+  }),
+
+  // * --- group profile edit page (item 5): editChat.tsx awaits
+  // * appCommunitiesManager.getJoinedCommunities() before rendering;
+  // * its processResult reads result.chats and keeps only community
+  // * entries. No communities exist locally — an empty chats list is
+  // * the true answer, and it unblocks the whole page (name / photo
+  // * editing goes through the already-implemented edit handlers).
+  'communities.getJoinedCommunities': async() => ({
+    _: 'messages.chats',
+    chats: []
+  }),
+
+  // * --- emoji panel (item 3): EmojiTab.init awaits all four group
+  // * flavours plus getEmojiStickers before it drops its preloader;
+  // * one rejection kept the panel spinning forever.
+  'messages.getEmojiGroups': async() => localEmojiGroupsResult(await buildLocalEmojiGroups()),
+  'messages.getEmojiStickerGroups': async() => localEmojiGroupsResult(await buildLocalEmojiGroups()),
+  'messages.getEmojiStatusGroups': async() => localEmojiGroupsResult(await buildLocalEmojiGroups()),
+  'messages.getEmojiProfilePhotoGroups': async() => localEmojiGroupsResult(await buildLocalEmojiGroups()),
+
+  'messages.getEmojiStickers': async() => {
+    await ensureBuiltinSets();
+    const sets = await readRegistry<LocalStickerSetReg>('stickerSets');
+    const objects: any[] = [];
+    for(const [shortName, reg] of Object.entries(sets)) {
+      if(reg.kind === 'emoji') {
+        objects.push(await buildStickerSetObject(shortName, reg));
+      }
+    }
+    return {_: 'messages.allStickers', hash: 0, sets: objects};
+  },
+
+  // * --- reactions (item 9): appReactionsManager preloads top reactions
+  // * and saved reaction tags at startup; getSavedReactionTags caches
+  // * its promise, so the initial 400 poisoned every later read and the
+  // * reaction UI never became usable. sendReaction itself was already
+  // * implemented — these are the missing reads around it.
+  'messages.getTopReactions': async() => localReactionsResult(LOCAL_TOP_REACTION_EMOTICONS),
+  'messages.getRecentReactions': async() => localReactionsResult(LOCAL_TOP_REACTION_EMOTICONS),
+  'messages.getDefaultTagReactions': async() => localReactionsResult(LOCAL_TOP_REACTION_EMOTICONS),
+  'messages.getSavedReactionTags': async() => ({
+    _: 'messages.savedReactionTags',
+    hash: 0,
+    tags: []
+  }),
+  'messages.updateSavedReactionTag': async() => true,
+  'messages.clearRecentReactions': async() => true,
+
+  // * paid reactions have no local economy; the manager reads
+  // * updates[0] as updatePaidReactionPrivacy and adopts its privacy —
+  // * "default" is the honest local state
+  'messages.getPaidReactionPrivacy': async() => ({
+    _: 'updates',
+    updates: [{
+      _: 'updatePaidReactionPrivacy',
+      privacy: {_: 'paidReactionPrivacyDefault'}
+    }],
+    users: [],
+    chats: [],
+    date: nowDate(),
+    seq: 0
+  }),
+
+  // * --- profile media tabs: per-filter counters over the local store
+  'messages.getSearchCounters': async(params) => {
+    const peerId = inputPeerToPeerId(params?.peer);
+    const records = peerId !== undefined ? await LocalDb.getMessagesByPeer(peerId) : [];
+    const messages = records.map((record) => record.message);
+    return {
+      _: 'messages.searchCounters',
+      counters: (params?.filters || []).map((filter: any) => ({
+        _: 'searchCounter',
+        filter,
+        count: messages.filter((message) => countMessageForFilter(message, filter?._)).length
+      }))
+    };
+  }
+};
+
+Object.assign(handlers, phase3Handlers4);

@@ -114,6 +114,8 @@ import parseUriParams from '@helpers/string/parseUriParams';
 import getMessageThreadId from '@appManagers/utils/messages/getMessageThreadId';
 import findUpTag from '@helpers/dom/findUpTag';
 import showForwardPopup from '@components/popups/forward';
+import showLocalCallPopup from '@components/popups/localCall';
+import {isLocalMode} from '@lib/localMode/seed';
 import {AppBackgroundTab} from '@components/sidebarLeft/tabs/background';
 import partition from '@helpers/array/partition';
 import indexOfAndSplice from '@helpers/array/indexOfAndSplice';
@@ -2334,6 +2336,20 @@ export class AppImManager extends EventListenerBase<{
   }
 
   public callUser(userId: UserId, type: CallType): Promise<void> {
+    // * Local mode (phase 3): calls are simulated — a settings popup
+    // * (voice/video + duration) opens a fake call screen, and ending
+    // * it leaves a call record in the chat. The real call machinery
+    // * (and its network) never runs. Every call entry point (topbar
+    // * menu + call button, profile, bubbles, calls tab) funnels
+    // * through here, so this one branch covers them all.
+    if(isLocalMode()) {
+      return showLocalCallPopup({
+        peerId: userId.toPeerId(),
+        type,
+        managers: this.managers
+      });
+    }
+
     // Loads while the confirmations and the call request go on.
     preloadNoiseSuppression();
     // * the account the call is placed from: the tab can switch to another while this waits its turn

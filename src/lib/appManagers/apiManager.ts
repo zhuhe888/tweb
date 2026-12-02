@@ -714,6 +714,10 @@ export class ApiManager extends ApiManagerMethods {
       // * delegated call, so the hooks are always set when a handler runs.
       setLocalModeHooks({
         processLocalUpdate: (update) => this.apiUpdatesManager.processLocalUpdate(update),
+        // * fix5: lets handlers whose RPC answer the managers never
+        // * process (messages.deleteChat -> Bool) still push their
+        // * effect through the updates pipeline
+        processUpdateMessage: (updates) => this.apiUpdatesManager.processUpdateMessage(updates),
         reloadConversation: (peerId) => this.appMessagesManager.reloadConversation(peerId),
         // * Phase 3: the local layer announces the connection state
         // * through the same rootScope event real networkers use, so the

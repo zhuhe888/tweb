@@ -330,6 +330,17 @@ export class AppUsersManager extends AppManager {
     return this.pushRecentPeer(peerId, RECENTLY_CLOSED_LIST);
   }
 
+  // * local mode (fix6): the public counterpart pushRecentlyClosedChat
+  // * never had — upstream removes from the recent-search list in
+  // * public (removeRecentSearch above) but only ever clears the
+  // * closed-chats list wholesale. The local delete paths call this
+  // * through the LocalModeHooks bridge so a deleted group/channel
+  // * leaves the persisted list and the tip-card carousel stops
+  // * rebuilding a row for it (twtest11 item 2).
+  public removeRecentlyClosedChat(peerId: PeerId) {
+    return this.removeRecentPeer(peerId, RECENTLY_CLOSED_LIST);
+  }
+
   public clearRecentSearch() {
     return this.appStateManager.getState().then((state) => {
       const recentSearch = state.recentSearch || [];

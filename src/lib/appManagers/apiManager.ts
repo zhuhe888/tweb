@@ -719,6 +719,10 @@ export class ApiManager extends ApiManagerMethods {
         // * effect through the updates pipeline
         processUpdateMessage: (updates) => this.apiUpdatesManager.processUpdateMessage(updates),
         reloadConversation: (peerId) => this.appMessagesManager.reloadConversation(peerId),
+        // * fix6: local deletes also scrub the peer from the persisted
+        // * recentlyClosedChats list, or the chat-tips carousel rebuilds
+        // * a row for the deleted chat from its peers-storage shell
+        forgetRecentlyClosedChat: (peerId) => this.appUsersManager.removeRecentlyClosedChat(peerId),
         // * Phase 3: the local layer announces the connection state
         // * through the same rootScope event real networkers use, so the
         // * "waiting for network" banner and every other consumer of

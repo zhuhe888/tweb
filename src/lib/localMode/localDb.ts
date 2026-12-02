@@ -22,9 +22,9 @@
  * - messages: {key: `${peerId}:${id}`, peerId, id, randomId?, message},
  *             keyPath 'key', index 'byPeer' on 'peerId'
  * - meta:     small keyed records, keyPath 'key' — the id/pts counters
- *             ({key: 'counters', userSeq, chatSeq, fileSeq, pts}) and the
- *             contact id set ({key: 'contactIds', ids: number[]}). The
- *             counters moved here in phase 2: the handlers run in the
+ *             ({key: 'counters', userSeq, chatSeq, fileSeq, msgSeq, pts})
+ *             and the contact id set ({key: 'contactIds', ids: number[]}).
+ *             The counters moved here in phase 2: the handlers run in the
  *             SharedWorker, which has no localStorage; the phase-1
  *             localStorage counters in seed.ts only ever served the main
  *             thread's first-run seed and are not read by the worker.
@@ -111,6 +111,10 @@ export type LocalCountersRecord = {
   userSeq: number,
   chatSeq: number,
   fileSeq: number,
+  /** fix3: account-wide message id sequence (see localApi.ts
+   * nextMessageId). Absent on profiles created before fix3; localApi
+    * seeds it once from the highest stored message id. */
+  msgSeq?: number,
   pts: number
 };
 

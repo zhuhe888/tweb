@@ -12,6 +12,9 @@ import toggleDisability from '@helpers/dom/toggleDisability';
 import {useSuperTab} from '@components/solidJsTabs/superTabProvider';
 import {useHotReloadGuard} from '@lib/solidjs/hotReloadGuard';
 import type {AppNewChannelTab} from '@components/solidJsTabs/tabs';
+import CheckboxFieldTsx from '@components/checkboxFieldTsx';
+import type CheckboxField from '@components/checkboxField';
+import {isLocalMode} from '@lib/localMode/seed';
 
 const NewChannel = () => {
   const [tab] = useSuperTab<typeof AppNewChannelTab>();
@@ -22,6 +25,9 @@ const NewChannel = () => {
   let nameField!: InputField;
   let descField!: InputField;
   let nextBtn: HTMLButtonElement;
+  // * Local mode (phase 3): the upstream tab only creates broadcast
+  // * channels; locally a megagroup (supergroup) choice is offered too
+  let megaCheckboxField: CheckboxField | undefined;
 
   const avatarEdit = new AvatarEdit((_upload) => {
     uploadAvatar = _upload;
@@ -47,7 +53,8 @@ const NewChannel = () => {
       const options: Parameters<AppChatsManager['createChannel']>[0] = {
         title,
         about,
-        broadcast: true
+        broadcast: !(isLocalMode() && megaCheckboxField?.checked),
+        megagroup: isLocalMode() && !!megaCheckboxField?.checked
       };
       handleChannelsTooMuch(() => tab.managers.appChatsManager.createChannel(options))
       .then(async(channelId) => {
@@ -101,6 +108,14 @@ const NewChannel = () => {
           instanceRef={(ref) => descField = ref}
         />
       </div>
+      {isLocalMode() && (
+        <div class="local-channel-type">
+          <CheckboxFieldTsx
+            text="LocalMode.CreateAsSupergroup"
+            ref={(ref) => megaCheckboxField = ref}
+          />
+        </div>
+      )}
     </Section>
   );
 };

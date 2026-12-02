@@ -593,6 +593,7 @@ const lang = {
   'LocalMode.BotTokenHint': 'Paste a token from @BotFather — stored only on this device.',
   'LocalMode.PackLink': 'Pack link (addstickers / addemoji)',
   'LocalMode.PackImport': 'Import Pack',
+  'LocalMode.PackImportFolder': 'Import from Folder',
   'LocalMode.PackImported': 'Pack imported',
   'LocalMode.NeedBotToken': 'Set a Bot token first, then paste the pack link.',
   'LocalMode.PostStory': 'Post a Story (photo)',

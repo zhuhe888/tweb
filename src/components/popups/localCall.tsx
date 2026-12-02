@@ -61,7 +61,6 @@ export default function showLocalCallPopup(options: {
       });
 
       let startBtn!: HTMLButtonElement;
-      let endBtn!: HTMLButtonElement;
       let timer: ReturnType<typeof setInterval> | undefined;
       let startedAt = 0;
       let finished = false;
@@ -104,7 +103,6 @@ export default function showLocalCallPopup(options: {
 
       onMount(() => {
         attachClickEvent(startBtn, start, {listenerSetter});
-        attachClickEvent(endBtn, () => finish(true), {listenerSetter});
         durationField.value = '30';
         managers.appUsersManager.getUser(userId).then((user: MTUser) => {
           if(!middleware() || !user) return;
@@ -169,7 +167,11 @@ export default function showLocalCallPopup(options: {
                 {callType() === 'video' ? i18n('LocalMode.CallVideo') : i18n('LocalMode.CallVoice')}
               </div>
               <div class="local-call-timer">{formatTime(elapsed())}</div>
-              <button ref={endBtn} class="btn-primary btn-color-red local-mode-action">{i18n('LocalMode.CallEnd')}</button>
+              {/* the end button only exists once the call stage renders,
+                  long after onMount — an attachClickEvent there bound
+                  nothing and manual hangup was dead (fix4). A Solid
+                  onClick prop binds when the element is created. */}
+              <button onClick={() => finish(true)} class="btn-primary btn-color-red local-mode-action">{i18n('LocalMode.CallEnd')}</button>
             </div>
           </Show>
         </>

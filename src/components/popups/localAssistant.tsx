@@ -84,7 +84,11 @@ function pickAvatarImage(onPicked: (photo: PickedPhoto, previewUrl: string) => v
   const input = document.createElement('input');
   input.type = 'file';
   input.accept = 'image/*';
+  // * one-shot, same stale-listener hazard as pickAnyFile (fix4)
+  let fired = false;
   input.addEventListener('change', async() => {
+    if(fired) return;
+    fired = true;
     const file = input.files?.[0];
     if(!file) return;
 
@@ -100,7 +104,18 @@ function pickAnyFile(accept: string, onPicked: (file: File) => void) {
   const input = document.createElement('input');
   input.type = 'file';
   input.accept = accept;
+  // * one-shot (fix4): the input is never added to the DOM and the old
+  // * listener stayed armed forever — a later file pick anywhere in the
+  // * session could re-fire a stale picker and inject the file as the
+  // * wrong media kind (twtest9 item 2c: a .txt and a .wav landed as
+  // * messageMediaPhoto). Disarm after the first change, whatever it
+  // * carries.
+  let fired = false;
   input.addEventListener('change', () => {
+    if(fired) {
+      return;
+    }
+    fired = true;
     const file = input.files?.[0];
     if(file) {
       onPicked(file);

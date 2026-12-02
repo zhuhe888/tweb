@@ -3621,6 +3621,36 @@ async function retopPeerDialog(peerId: number): Promise<void> {
   await LocalDb.put('dialogs', record);
 }
 
+/** Delete individual messages of one peer by id (single-message
+ * delete, as opposed to deletePeerMessages' range wipe). The chat /
+ * channel creation service message is never removed: basic-group
+ * membership is derived from it (messages.getFullChat) and a channel
+ * keeps it through a full clear (channels.deleteHistory), so losing
+ * it to a single delete would corrupt the peer. When the dialog's
+ * top message is among the deleted, the dialog falls back to the
+ * newest survivor via retopPeerDialog — the same fallback
+ * deleteHistory uses. */
+async function deleteSingleMessages(peerId: number, ids: Set<number>): Promise<number> {
+  const records = await LocalDb.getMessagesByPeer(peerId);
+  const dialog = await LocalDb.get<LocalDialogRecord>('dialogs', peerId);
+  let count = 0;
+  let topDeleted = false;
+  for(const record of records) {
+    if(!ids.has(record.message.id)) continue;
+    const action = record.message?.action?._;
+    if(action === 'messageActionChatCreate' || action === 'messageActionChannelCreate') continue;
+    if(dialog && dialog.topMessageId === record.message.id) {
+      topDeleted = true;
+    }
+    await LocalDb.delete('messages', record.key);
+    count++;
+  }
+  if(count && topDeleted) {
+    await retopPeerDialog(peerId);
+  }
+  return count;
+}
+
 const phase3Handlers3: {[method: string]: LocalHandler} = {
   // * private + basic-group delete / clear (the recorded flow):
   // * showDeleteDialogPopup -> flushHistory -> doFlushHistory lands
@@ -3653,6 +3683,70 @@ const phase3Handlers3: {[method: string]: LocalHandler} = {
       pts_count: 0,
       count,
       offset: 0
+    };
+  },
+
+  // * single-message delete, private chats + basic groups (sibling of
+  // * the deleteHistory defect, caught on the real device 2026-12-02:
+  // * the "Delete message" confirmation closed and nothing happened —
+  // * this method was unhandled and died as a silent 400). The
+  // * manager's contract (appMessagesManager.deleteMessagesInner):
+  // * the bubbles' mids are converted with getServerMessageId and
+  // * messages.deleteMessages is called with {revoke, id} — NO peer.
+  // * Local ids ARE the server ids (fix3's account-global sequence;
+  // * for non-channel peers mid === id), so the records are located
+  // * by id across all peers. The manager removes the bubbles itself
+  // * from the answer (processLocalDeleteMessages), which only
+  // * forwards pts/pts_count — so the answer is the readHistory-shaped
+  // * affectedMessages echo (current pts, pts_count 0), a no-op for
+  // * the pts machine. revoke is accepted; there is only the one
+  // * local copy to delete.
+  'messages.deleteMessages': async(params) => {
+    const ids = new Set<number>((params?.id || []).filter((id: any) => Number.isInteger(id) && id > 0));
+    if(ids.size) {
+      const records = await LocalDb.getAll<LocalMessageRecord>('messages');
+      const byPeer = new Map<number, Set<number>>();
+      for(const record of records) {
+        if(!ids.has(record.message.id)) continue;
+        let peerIds = byPeer.get(record.peerId);
+        if(!peerIds) {
+          byPeer.set(record.peerId, peerIds = new Set<number>());
+        }
+        peerIds.add(record.message.id);
+      }
+      for(const [peerId, peerIds] of byPeer) {
+        await deleteSingleMessages(peerId, peerIds);
+      }
+    }
+
+    return {
+      _: 'messages.affectedMessages',
+      pts: await currentPts(),
+      pts_count: 0
+    };
+  },
+
+  // * single-message delete in channels / supergroups: the manager
+  // * routes channel peers to channels.deleteMessages with
+  // * {channel, id} (no revoke). The ids are the channel's server
+  // * ids, which locally are the same global sequence (the manager's
+  // * mid for a channel message is MESSAGE_ID_OFFSET + id and
+  // * getServerMessageId strips the offset back off). Same
+  // * affectedMessages answer as the private path.
+  'channels.deleteMessages': async(params) => {
+    const chatId = channelIdFromInput(params?.channel);
+    if(chatId === undefined) {
+      throw badRequestError('CHANNEL_INVALID', 'Local mode: channels.deleteMessages without a channel');
+    }
+    const ids = new Set<number>((params?.id || []).filter((id: any) => Number.isInteger(id) && id > 0));
+    if(ids.size) {
+      await deleteSingleMessages(-chatId, ids);
+    }
+
+    return {
+      _: 'messages.affectedMessages',
+      pts: await currentPts(),
+      pts_count: 0
     };
   },
 

@@ -276,17 +276,28 @@ export default class ChatTopbar {
       this.managers.appMessagesManager.localModeSetSenderSwitch(this.peerId, 0)
       .then(() => this.refreshLocalSenderPlate());
     }, {listenerSetter: this.listenerSetter});
-    attachClickEvent(this.localSenderPlateContainer, () => {
+    const openLocalSenderPicker = () => {
       // * private chats have no picker (the menu item toggles directly);
       // * in groups the plate reopens the member list to switch again
-      if(this.peerId && !this.peerId.isUser() && this.localSenderFromId) {
-        showLocalSenderPickerPopup({
-          peerId: this.peerId,
-          managers: this.managers,
-          onPick: () => this.refreshLocalSenderPlate()
-        });
+      if(!this.peerId || this.peerId.isUser() || !this.localSenderFromId) {
+        return;
       }
-    }, {listenerSetter: this.listenerSetter});
+      if(document.querySelector('.popup-local-sender-picker')) {
+        return; // * already open — both listeners below can fire per click
+      }
+      showLocalSenderPickerPopup({
+        peerId: this.peerId,
+        managers: this.managers,
+        onPick: () => this.refreshLocalSenderPlate()
+      });
+    };
+    attachClickEvent(this.localSenderPlateContainer, openLocalSenderPicker, {listenerSetter: this.listenerSetter});
+    // * fix4: attachClickEvent gates its callback on a moved-since-down
+    // * heuristic that dropped real plate clicks in the twtest9 run, so
+    // * the group plate never reopened the member list. A plain click
+    // * listener on the same element makes the reopen unconditional;
+    // * the already-open guard keeps it to a single popup.
+    this.listenerSetter.add(this.localSenderPlateContainer)('click', openLocalSenderPicker);
 
     // * construction end
 
@@ -1002,7 +1013,12 @@ export default class ChatTopbar {
     this.localSenderFromId = fromId;
     this.localSenderPlateContainer.classList.toggle('hide', !fromId);
     if(fromId) {
-      const user = this.managers.appUsersManager.getUser(fromId as UserId);
+      // * fix4: main-thread managers are proxies — getUser returns a
+      // * promise, and reading .first_name off the promise itself made
+      // * the plate render "当前以 身份发消息" with an empty name in
+      // * both private and group chats. Await it like every other
+      // * main-thread consumer does.
+      const user = await this.managers.appUsersManager.getUser(fromId as UserId).catch(() => undefined);
       const name = user ? [user.first_name, user.last_name].filter(Boolean).join(' ') : '';
       this.localSenderPlateLabel.replaceChildren(i18n('LocalMode.SpeakingAs', [name]));
     }

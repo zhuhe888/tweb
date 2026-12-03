@@ -2313,6 +2313,7 @@ function buildDocumentObject(docId: number, reg: LocalDocumentReg): any {
   }
   if(reg.fileName) {
     attributes.push({_: 'documentAttributeFilename', file_name: reg.fileName});
+  }
   // * fix11 (C3): a .tgs sticker document must carry the canonical
   // * 'AnimatedSticker.tgs' filename — appDocsManager.saveDoc only
   // * types a document as a Lottie sticker when its mime is
@@ -2324,7 +2325,6 @@ function buildDocumentObject(docId: number, reg: LocalDocumentReg): any {
     (reg.kind === 'sticker' || reg.kind === 'stickers' || reg.kind === 'emoji') &&
     !reg.fileName) {
     attributes.push({_: 'documentAttributeFilename', file_name: 'AnimatedSticker.tgs'});
-  }
   }
 
   const document: any = {

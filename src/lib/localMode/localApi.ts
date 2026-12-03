@@ -3958,7 +3958,7 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
    * status icons exactly like emoji ones (the renderer draws them
    * through the same document pipeline). */
   'localMode.listEmojiIconSets': async() => {
-    await ensureBuiltInSets();
+    await ensureBuiltinSets();
     const sets = await readRegistry<LocalStickerSetReg>('stickerSets');
     const documents = await readRegistry<LocalDocumentReg>('documents');
     const iconOf = (docId: number) => {

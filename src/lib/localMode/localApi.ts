@@ -1743,6 +1743,46 @@ const handlers: {[method: string]: LocalHandler} = {
     pFlags: {}
   }),
 
+  // * fix11 (A3): the Edit Contact tab (sidebarRight/tabs/editContact)
+  // * awaits appPrivacyManager.getPrivacy for two keys inside the
+  // * Promise.all its init() starts with — with no handler here the
+  // * local dispatcher threw LOCAL_MODE_NOT_IMPLEMENTED, the tab's
+  // * open() swallowed the rejection ('open tab error') and the whole
+  // * tab rendered blank (twtest15). Rules persist per privacy key in
+  // * the meta store, defaulting to allow-all; setPrivacy maps the
+  // * input rules into output shape so getPrivacy returns them
+  // * verbatim.
+  'account.getPrivacy': async(params) => {
+    const key = params?.key?._ || 'privacyKeyStatusTimestamp';
+    const stored = await LocalDb.get<any>('meta', 'privacy:' + key);
+    return {
+      _: 'account.privacyRules',
+      rules: stored?.rules?.length ? stored.rules : [{_: 'privacyValueAllowAll'}],
+      users: [],
+      chats: []
+    };
+  },
+
+  'account.setPrivacy': async(params) => {
+    const key = params?.key?._ || 'privacyKeyStatusTimestamp';
+    const rules = (params?.rules || []).map((rule: any) => {
+      const out: any = {_: String(rule?._ || '').replace(/^inputPrivacyValue/, 'privacyValue')};
+      if(Array.isArray(rule?.users)) {
+        out.users = rule.users
+          .map((u: any) => inputPeerToPeerId(u))
+          .filter((id: any) => id !== undefined);
+      }
+      return out;
+    });
+    await LocalDb.put('meta', {key: 'privacy:' + key, rules});
+    return {
+      _: 'account.privacyRules',
+      rules: rules.length ? rules : [{_: 'privacyValueAllowAll'}],
+      users: [],
+      chats: []
+    };
+  },
+
   'payments.getStarsStatus': () => ({
     _: 'payments.starsStatus',
     balance: {
@@ -2036,6 +2076,25 @@ async function handleLocalApiCall(method: string, params: any): Promise<any> {
  * source lives in localDb's open timeout. */
 const LOCAL_CALL_WATCHDOG_MS = 10000;
 
+/** fix11 (F): send-class calls get a hard settle deadline on top of
+ * the log-only watchdog. A send whose handler never settles leaves
+ * its bubble in the sending state forever — and on the real machine
+ * one stuck media send wedged every send queued behind it. When the
+ * deadline hits, the call rejects with a plain 400 (never 401/406):
+ * the manager marks that one message failed (retryable) and the
+ * queue behind it proceeds. A handler that completes after the
+ * deadline still lands in the store — its updates are dropped with
+ * the rejected promise, so the message appears on the next history
+ * load instead of spinning eternally. 30s is far beyond any healthy
+ * local send (they settle in well under a second). */
+const LOCAL_SEND_SETTLE_MS = 30000;
+const LOCAL_SEND_METHODS = new Set([
+  'messages.sendMessage',
+  'messages.sendMedia',
+  'messages.sendMultiMedia',
+  'localMode.injectPeerMessage'
+]);
+
 export function invokeLocalApi(method: string, params: any, options?: any): CancellablePromise<any> {
   const deferred = deferredPromise<any>();
   let settled = false;
@@ -2045,15 +2104,31 @@ export function invokeLocalApi(method: string, params: any, options?: any): Canc
     }
   }, LOCAL_CALL_WATCHDOG_MS);
 
-  handleLocalApiCall(method, params).then(
-    (result) => {
+  const settleGuard = LOCAL_SEND_METHODS.has(method) ? setTimeout(() => {
+    if(!settled) {
       settled = true;
       clearTimeout(watchdog);
+      log.error('local send call exceeded the settle deadline, failing it', method);
+      deferred.reject(badRequestError(
+        'LOCAL_MODE_SEND_TIMEOUT',
+        'Local mode: the send did not complete in time and was marked failed'
+      ));
+    }
+  }, LOCAL_SEND_SETTLE_MS) : undefined;
+
+  handleLocalApiCall(method, params).then(
+    (result) => {
+      if(settled) return;
+      settled = true;
+      clearTimeout(watchdog);
+      if(settleGuard) clearTimeout(settleGuard);
       deferred.resolve(result);
     },
     (err) => {
+      if(settled) return;
       settled = true;
       clearTimeout(watchdog);
+      if(settleGuard) clearTimeout(settleGuard);
       deferred.reject(err);
     }
   );
@@ -2238,6 +2313,18 @@ function buildDocumentObject(docId: number, reg: LocalDocumentReg): any {
   }
   if(reg.fileName) {
     attributes.push({_: 'documentAttributeFilename', file_name: reg.fileName});
+  // * fix11 (C3): a .tgs sticker document must carry the canonical
+  // * 'AnimatedSticker.tgs' filename — appDocsManager.saveDoc only
+  // * types a document as a Lottie sticker when its mime is
+  // * application/x-tgsticker AND its filename is exactly that;
+  // * without it the doc fell through to the plain-document branch
+  // * and rendered as an "Unknown.file" bubble even though the
+  // * sticker attribute was present (twtest15, g1 message id 5)
+  if(reg.mime === 'application/x-tgsticker' &&
+    (reg.kind === 'sticker' || reg.kind === 'stickers' || reg.kind === 'emoji') &&
+    !reg.fileName) {
+    attributes.push({_: 'documentAttributeFilename', file_name: 'AnimatedSticker.tgs'});
+  }
   }
 
   const document: any = {
@@ -3346,6 +3433,12 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
     return {_: 'boolTrue'};
   },
 
+  // * fix11 (F): sticker suggestions by emoticon — renderMessage
+  // * asks for these whenever a message carries emoji; unhandled it
+  // * logged a LOCAL_MODE_NOT_IMPLEMENTED renderMessage error on
+  // * every such bubble. There are no server suggestions locally.
+  'messages.getStickers': async() => ({_: 'messages.stickers', hash: 0, stickers: []}),
+
   'messages.getFavedStickers': async() => ({_: 'messages.favedStickers', hash: 0, stickers: []}),
 
   'messages.getArchivedStickers': async() => ({_: 'messages.archivedStickers', count: 0, sets: []}),
@@ -3356,9 +3449,46 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
     await ensureBuiltinSets();
     const out: any[] = [];
     for(const id of params?.document_id || []) {
-      const reg = await getDocumentReg(+id);
+      // * fix11 (C3): ids are DocId strings and can exceed the safe
+      // * integer range (the premium group's 5269590556232664327) —
+      // * +id ROUNDS those, and appEmojiManager matches the answer
+      // * by exact id string, so a rounded id resolved to undefined
+      // * and the panel crashed on wrapSticker({doc: undefined}).
+      // * Keep the raw string form for registry keys and the
+      // * returned document's id; only the files copy below uses
+      // * the numeric form, because upload.getFile looks files up
+      // * with +location.id as well.
+      const rawId = String(id);
+      const docId: any = String(+id) === rawId ? +id : rawId;
+      const reg = await getDocumentReg(rawId as any) ?? await getDocumentReg(+id);
       if(reg) {
-        out.push(buildDocumentObject(+id, reg));
+        out.push(buildDocumentObject(docId, reg));
+        continue;
+      }
+      // * fix11 (C3): appEmojiManager.getEmojiGroups appends its own
+      // * "premium" group with a hard-coded server emoji id that can
+      // * never exist locally. The emoticons dropdown renders every
+      // * group's icon through wrapSticker({doc}) with NO undefined
+      // * guard, so a missing document here became a TypeError
+      // * pageerror on every panel open (twtest15). Answer unknown
+      // * ids with the built-in star document re-keyed to the
+      // * requested id, and register that alias so upload.getFile
+      // * can serve its bytes too.
+      const sets = await readRegistry<LocalStickerSetReg>('stickerSets');
+      const starId = sets['LocalEmoji']?.docIds?.[0];
+      const star = starId !== undefined ? await getDocumentReg(starId) : undefined;
+      if(star) {
+        await updateRegistry<LocalDocumentReg>('documents', (entries) => {
+          entries[rawId] = {...star};
+        });
+        // * upload.getFile resolves a document location by using the
+        // * document id AS the files-store key, so the alias needs
+        // * the star's bytes under the requested id as well
+        const starFile = await LocalDb.get<any>('files', star.fileId);
+        if(starFile) {
+          await LocalDb.put('files', {...starFile, id: +id});
+        }
+        out.push(buildDocumentObject(docId, star));
       }
     }
     return out;
@@ -3890,8 +4020,22 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
    * a menu or an icon; the returned count is the merged total. */
   'localMode.importPack': async(params) => {
     const kind = params?.kind === 'emoji' ? 'emoji' : 'stickers';
-    const name = String(params?.name || '');
+    let name = String(params?.name || '');
     const sets = await readRegistry<LocalStickerSetReg>('stickerSets');
+    // * fix11 (E): a pack whose name collides with a built-in
+    // * OFFICIAL set (AnimatedEmoji, HotCherry, ...) used to merge
+    // * INTO that set — the official entry kept its title and its
+    // * official flag, so the assistant's icon section showed only
+    // * the one 「官方图标」 menu with a bigger count and the imported
+    // * pack never got a menu of its own (the panel still showed the
+    // * merged set, so the icons "worked" there). Imported packs now
+    // * always land in their own non-official entry: on a collision
+    // * the pack registers under a suffixed key (its documents keep
+    // * that setName too), and repeat imports of the same pack find
+    // * the suffixed entry and merge there as before.
+    if(sets[name]?.official) {
+      name = name + '_imported';
+    }
     const existing = sets[name];
     const docIds: number[] = existing ? [...existing.docIds] : [];
 
@@ -4099,6 +4243,28 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
       date: nowDate(),
       seq: 0
     };
+  },
+
+  /** fix11 (G): factory reset. Every store of the local fact source
+   * is cleared in place (the database itself stays — the worker
+   * holds the connection open, so a deleteDatabase from the page
+   * would block forever), the in-memory caches that would resurrect
+   * state (id counters, seed single-flights, pending upload parts)
+   * are dropped, and the seed is rebuilt immediately: the self user
+   * and the built-in official icon sets. The page half of the reset
+   * (account cache db + localStorage + reload) lives in the
+   * assistant's danger zone. */
+  'localMode.resetAll': async() => {
+    for(const store of ['users', 'chats', 'dialogs', 'messages', 'meta', 'files', 'stories'] as const) {
+      await LocalDb.clear(store);
+    }
+    countersCache = undefined;
+    selfSeededPromise = undefined;
+    builtinSetsPromise = undefined;
+    uploadParts.clear();
+    await ensureSelfInDb();
+    await ensureBuiltinSets();
+    return {_: 'boolTrue'};
   },
 
   'localMode.getSenderSwitch': async(params) => {

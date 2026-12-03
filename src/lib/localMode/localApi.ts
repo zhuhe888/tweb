@@ -3937,9 +3937,8 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
         docIds,
         ...(existing?.official ? {official: true} : {})
       };
-    });
-    });
-    return {count: docIds.length, title};
+        });
+        return {count: docIds.length, title};
   },
 
   'localMode.listEmojiIcons': async() => {

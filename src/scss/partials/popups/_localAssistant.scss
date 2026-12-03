@@ -172,6 +172,26 @@
   .local-mode-icon-clear {
     font-size: .875rem;
   }
+
+  // * fix10 (A5): the icon sets as menus — one full-width header row
+  // * per set (click opens it, right-click deletes an imported pack);
+  // * the grid inside a menu reuses .local-mode-icon-grid above
+  .local-mode-icon-sets {
+    margin-top: .75rem;
+  }
+
+  .local-mode-icon-set {
+    margin-top: .5rem;
+  }
+
+  .local-mode-icon-set-header {
+    width: 100%;
+    height: 2.5rem;
+    padding: 0 .875rem;
+    border-radius: $border-radius-medium;
+    text-transform: none;
+    text-align: start;
+  }
 }
 
 // * phase 3: the sender-switch reminder plate in the chat topbar —
@@ -330,39 +350,46 @@
   }
 }
 
-.local-time-strip {
-  display: flex;
-  align-items: center;
-  gap: .5rem;
-  margin: 0 auto .375rem;
-  padding: .375rem .75rem;
-  max-width: 100%;
-  font-size: .875rem;
-  color: var(--primary-text-color);
-  background: var(--saved-messages-background, rgba(128, 128, 128, .14));
-  border-radius: .625rem;
-  cursor: pointer;
-
-  &.hide {
-    display: none;
-  }
-
-  .local-time-strip-text {
-    flex: 1;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .local-time-strip-clear {
-    flex: none;
-    font-size: .8rem;
-    line-height: 1;
-    padding: .25rem;
-  }
-}
+// * fix10 (C1): the .local-time-strip styles went with the strip
+// * itself — the send-time override's only entry is the date pill now
 
 // * fix7 (D3): the contact presence amount field stays compact
 .local-mode-presence-amount {
   max-width: 7rem;
+}
+
+// * fix10 (A3): the local section of the profile card's edit tab
+// * (sidebarRight editContact) — outside the assistant popup, so
+// * these rules are unscoped; the class names it shares with the
+// * popup (.local-mode-presence, .local-mode-sub-title) get their
+// * metrics here for the tab context
+.local-edit-phone-row {
+  display: flex;
+  gap: .75rem;
+
+  .input-field {
+    flex: 1;
+  }
+}
+
+.local-edit-presence-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  margin-top: .75rem;
+}
+
+.edit-contact-container {
+  .local-mode-sub-title {
+    margin-top: 1rem;
+    font-size: .875rem;
+    color: var(--secondary-text-color);
+  }
+
+  .local-mode-presence {
+    height: 2rem;
+    padding: 0 .875rem;
+    border-radius: 1rem;
+    text-transform: none;
+  }
 }

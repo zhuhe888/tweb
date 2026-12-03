@@ -141,9 +141,10 @@
     text-transform: none;
   }
 
-  // * phase 3: status icon grid (section 4) — the alt glyph at display
-  // * size is the picker preview; the real document renders next to
-  // * names through the native emoji_status pipeline once set
+  // * phase 3: status icon grid (section 4). fix12 (item E):
+  // * imported sets render the real document inside the cell (see
+  // * IconCellMedia in localAssistant.tsx); official sets still show
+  // * the alt glyph, which for them is the artwork
   .local-mode-icon-grid {
     display: flex;
     flex-wrap: wrap;
@@ -166,6 +167,24 @@
     &.is-current {
       border-color: var(--primary-color);
       box-shadow: 0 0 0 1px var(--primary-color);
+    }
+  }
+
+  // * fix12 (item E): the rendered document inside an imported
+  // * set's cell — clicks belong to the cell button, not the media
+  .local-mode-icon-media {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2rem;
+    height: 2rem;
+    pointer-events: none;
+
+    img,
+    video,
+    canvas {
+      max-width: 100%;
+      max-height: 100%;
     }
   }
 

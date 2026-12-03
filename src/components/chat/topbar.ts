@@ -66,7 +66,7 @@ import createSubmenuTrigger from '@components/createSubmenuTrigger';
 import ButtonMenu, {ButtonMenuItemOptionsVerifiable} from '@components/buttonMenu';
 import {isLocalMode} from '@lib/localMode/seed';
 import showLocalSenderPickerPopup from '@components/popups/localSenderPicker';
-import showLocalOnlineCountPopup from '@components/popups/localOnlineCount';
+import showLocalCallPopup from '@components/popups/localCall';
 import {getCachedFullPeer} from '@stores/fullPeers';
 import Icon from '@components/icon';
 import {getDefaultOptions} from '@components/sidebarLeft/tabs/autoDeleteMessages/options';
@@ -93,6 +93,7 @@ export default class ChatTopbar {
   private subtitle: HTMLDivElement;
   private chatUtils: HTMLDivElement;
   private btnCall: HTMLButtonElement;
+  private btnLocalCall: HTMLButtonElement;
   private btnGroupCall: HTMLButtonElement;
   private btnGroupCallMenu: HTMLElement;
   private btnSearch: HTMLButtonElement;
@@ -226,12 +227,14 @@ export default class ChatTopbar {
       this.btnCall,
       this.btnGroupCall,
       this.btnGroupCallMenu,
+      this.btnLocalCall,
       this.btnSearch,
       this.btnLogFilters,
       this.btnMore
     ].filter(Boolean));
 
     this.pushButtonToVerify(this.btnCall, this.verifyCallButton.bind(this, 'voice'));
+    this.pushButtonToVerify(this.btnLocalCall, this.verifyLocalCallButton);
     this.pushButtonToVerify(this.btnGroupCall, this.verifyVideoChatButton.bind(this, 'nonadmin'));
     this.pushButtonToVerify(this.btnGroupCallMenu, this.verifyRtmpButton.bind(this));
 
@@ -599,13 +602,6 @@ export default class ChatTopbar {
       onClick: () => this.onSwitchSenderClick(),
       verify: () => this.verifySwitchSenderItem()
     }, {
-      // * Local mode (fix7, D4): set the group's displayed online
-      // * count without digging through the profile editor
-      icon: 'group',
-      text: 'LocalMode.SetOnlineCount',
-      onClick: () => this.onSetOnlineCountClick(),
-      verify: () => this.verifySetOnlineCountItem()
-    }, {
       icon: 'videochat',
       text: 'PeerInfo.Action.LiveStream',
       onClick: this.onJoinGroupCallClick,
@@ -946,7 +942,22 @@ export default class ChatTopbar {
       this.chat.initSearch();
     }, true);
 
-    this.btnLogFilters = ButtonIcon('filter', {ariaLabel: 'AdminRecentActionsFilters.ByType'});
+      // * Local mode (fix12): group chats get a call button of their
+    // * own, immediately left of search — the native btnCall only
+    // * ever shows for user peers. It opens the same simulated-call
+    // * settings as a private chat; the record lands in the group
+    // * (authored by the switched member while the sender switch is
+    // * active — see localMode.addCallRecord).
+    this.btnLocalCall = ButtonIcon('phone', {ariaLabel: 'Call'});
+    this.attachClickEvent(this.btnLocalCall, () => {
+      showLocalCallPopup({
+        peerId: this.peerId,
+        type: 'voice',
+        managers: this.managers
+      });
+    });
+
+  this.btnLogFilters = ButtonIcon('filter', {ariaLabel: 'AdminRecentActionsFilters.ByType'});
     this.attachClickEvent(this.btnLogFilters, () => {
       this.onFilterActionsClick();
     });
@@ -986,32 +997,13 @@ export default class ChatTopbar {
     return isLocalMode() && this.chat.type === ChatType.Chat && !this.chat.threadId;
   };
 
-  // * Local mode (fix7, D4): the online-count entry shows on group
-  // * chats (basic groups and supergroups — anywhere the header
-  // * prints an "N online" line)
-  private verifySetOnlineCountItem = () => {
-    return isLocalMode() && !this.peerId.isUser() && !this.chat.threadId;
-  };
-
-  private onSetOnlineCountClick = () => {
-    const chatId = this.peerId.toChatId();
-    showLocalOnlineCountPopup({
-      chatId,
-      managers: this.managers,
-      // * fix8 (defect 3): the header subtitle is recomputed only
-      // * when the peer changes, so a freshly set count showed up
-      // * only after the chat was reopened — the override itself
-      // * was already stored and read back correctly (twtest13:
-      // * reopening showed 42). Re-run the status prepare on apply
-      // * so the header follows immediately. It must be the
-      // * needClear form: prepare(false) drops a result that is not
-      // * already cached, and the override read never is.
-      onApply: () => {
-        if(this.peerId.toChatId() === chatId) {
-          this.status?.prepare(true).then((callback) => callback?.());
-        }
-      }
-    });
+  // * Local mode (fix12): the group call button (left of search)
+  // * shows on group chats — basic groups and megagroups, not on
+  // * broadcast channels (a call record makes no sense there) and
+  // * not inside forum topics
+  private verifyLocalCallButton = () => {
+    return isLocalMode() && this.chat.type === ChatType.Chat && !this.chat.threadId &&
+      !this.peerId.isUser() && !this.chat.isBroadcast;
   };
 
   private onSwitchSenderClick = async() => {
@@ -1184,6 +1176,18 @@ export default class ChatTopbar {
     this.listenerSetter.add(rootScope)('peer_full_update', (peerId) => {
       if(this.peerId === peerId) {
         this.verifyButtons();
+      }
+    });
+
+    // * Local mode (fix12): the online-count override now lives only
+    // * in the group profile editor (the topbar menu entry is gone);
+    // * when it is saved for the open chat, re-run the status prepare
+    // * so the header subtitle follows immediately. It must be the
+    // * needClear form: prepare(false) drops a result that is not
+    // * already cached, and the override read never is.
+    this.listenerSetter.add(rootScope)('local_chat_online_override', ({chatId}) => {
+      if(this.peerId && !this.peerId.isUser() && this.peerId.toChatId() === chatId) {
+        this.status?.prepare(true).then((callback) => callback?.());
       }
     });
 

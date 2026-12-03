@@ -1,4 +1,4 @@
-import {Component, createSignal, type Signal} from 'solid-js';
+import {Component, createSignal, Show, type Signal} from 'solid-js';
 import InputField from '@components/inputField';
 import EditPeer from '@components/editPeer';
 import CheckboxFieldTsx from '@components/checkboxFieldTsx';
@@ -25,6 +25,13 @@ import confirmationPopup from '@components/confirmationPopup';
 import {useSuperTab} from '@components/solidJsTabs/superTabProvider';
 import {usePromiseCollector} from '@components/solidJsTabs/promiseCollector';
 import type {AppEditContactTab} from '@components/solidJsTabs/tabs';
+// * Local mode (PC offline build, fix10 A3): the pencil on a local
+// * contact's profile card lands here — the tab grows the fields the
+// * native editor lacks (phone, username, presence tier, Premium)
+// * and saves them through the localMode wrappers instead of
+// * addContact. Inert on a real account.
+import {isLocalMode} from '@lib/localMode/seed';
+import {isLocalUserId} from '@lib/localMode/constants';
 
 const EditContact: Component = () => {
   const [tab] = useSuperTab<typeof AppEditContactTab>();
@@ -296,6 +303,155 @@ const EditContact: Component = () => {
           {rowsContainer}
         </Section>
       ), tab.middlewareHelper.get()));
+    }
+
+    // * Local mode (fix10, A3): the extended editor for a local
+    // * contact — phone split into country code + number (the
+    // * assistant's convention), username, the five presence tiers
+    // * and the Premium switch. Registered BEFORE the native save
+    // * handler below: on a local account this handler runs first
+    // * and stops the event, so the native addContact save (which
+    // * only knows name + the already-stored phone) never fires.
+    if(isLocalMode() && isLocalUserId(userId)) {
+      const user = await tab.managers.appUsersManager.getUser(userId);
+
+      const phoneCodeField = new InputField({
+        label: 'LocalMode.CountryCode',
+        name: 'local-edit-contact-country-code',
+        maxLength: 6
+      });
+      const phoneNumberField = new InputField({
+        label: 'LocalMode.PhoneNumber',
+        name: 'local-edit-contact-phone-number',
+        maxLength: 24
+      });
+      const usernameField = new InputField({
+        label: 'LocalMode.Username',
+        name: 'local-edit-contact-username',
+        maxLength: 32
+      });
+      const presenceAmountField = new InputField({
+        label: 'LocalMode.Presence',
+        name: 'local-edit-contact-presence-amount',
+        maxLength: 4
+      });
+      presenceAmountField.container.classList.add('local-mode-presence-amount');
+
+      // * split a stored phone into code + number (same known-prefix
+      // * table as the assistant's splitPhone)
+      const KNOWN_CODES = ['+852', '+853', '+886', '+86', '+44', '+49', '+33', '+81', '+82', '+65', '+61', '+1', '+7'];
+      const rawPhone = (user as any).phone || '';
+      const withPlus = rawPhone ? (rawPhone.startsWith('+') ? rawPhone : '+' + rawPhone.replace(/\D/g, '')) : '';
+      let phoneCode = '+86', phoneNumber = '';
+      if(withPlus) {
+        const code = KNOWN_CODES.find((c) => withPlus.startsWith(c));
+        if(code) {
+          phoneCode = code;
+          phoneNumber = withPlus.slice(code.length);
+        } else {
+          phoneNumber = withPlus.replace(/^\+/, '');
+        }
+      }
+      phoneCodeField.value = phoneCode;
+      phoneNumberField.value = phoneNumber;
+      usernameField.value = (user as any).username || '';
+
+      type PresenceKind = 'online' | 'justNow' | 'minutesAgo' | 'hoursAgo' | 'longAgo';
+      const [presence, setPresence] = createSignal<PresenceKind>('online');
+      const [premium, setPremium] = createSignal(!!user.pFlags.premium);
+      let presenceTouched = false;
+      const status = (user as any).status;
+      if(status?._ === 'userStatusOffline' && status.was_online) {
+        const delta = Math.max(0, Math.floor(Date.now() / 1000) - status.was_online);
+        if(delta < 60) {
+          setPresence('justNow');
+        } else if(delta < 3600) {
+          setPresence('minutesAgo');
+          presenceAmountField.value = String(Math.max(1, Math.round(delta / 60)));
+        } else {
+          setPresence('hoursAgo');
+          presenceAmountField.value = String(Math.max(1, Math.round(delta / 3600)));
+        }
+      } else if(status?._ !== 'userStatusOnline') {
+        setPresence('longAgo');
+      }
+      const pickPresence = (kind: PresenceKind) => {
+        presenceTouched = true;
+        setPresence(kind);
+      };
+
+      const phoneRow = document.createElement('div');
+      phoneRow.classList.add('local-edit-phone-row');
+      phoneRow.append(phoneCodeField.container, phoneNumberField.container);
+
+      const extraContainer = document.createElement('div');
+      renderComponent({
+        element: extraContainer,
+        Component: () => (
+          <Section>
+            {phoneRow}
+            {usernameField.container}
+            <div class="local-mode-sub-title">{i18n('LocalMode.Presence')}</div>
+            <div class="local-edit-presence-row">
+              <button class={`btn-primary ${presence() === 'online' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`} onClick={() => pickPresence('online')}>{i18n('LocalMode.PresenceOnline')}</button>
+              <button class={`btn-primary ${presence() === 'justNow' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`} onClick={() => pickPresence('justNow')}>{i18n('LocalMode.PresenceJustNow')}</button>
+              <button class={`btn-primary ${presence() === 'minutesAgo' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`} onClick={() => pickPresence('minutesAgo')}>{i18n('LocalMode.PresenceMinutesAgo')}</button>
+              <button class={`btn-primary ${presence() === 'hoursAgo' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`} onClick={() => pickPresence('hoursAgo')}>{i18n('LocalMode.PresenceHoursAgo')}</button>
+              <button class={`btn-primary ${presence() === 'longAgo' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`} onClick={() => pickPresence('longAgo')}>{i18n('LocalMode.PresenceLongAgo')}</button>
+            </div>
+            <Show when={presence() === 'minutesAgo' || presence() === 'hoursAgo'}>
+              {presenceAmountField.container}
+            </Show>
+            <Row>
+              <Row.CheckboxFieldToggle>
+                <CheckboxFieldTsx signal={[premium, setPremium]} toggle />
+              </Row.CheckboxFieldToggle>
+              <Row.Title>{i18n('LocalMode.Premium')}</Row.Title>
+            </Row>
+          </Section>
+        ),
+        middleware: tab.middlewareHelper.get()
+      });
+      tab.scrollable.append(extraContainer);
+
+      attachClickEvent(editPeer.nextBtn, async(e) => {
+        e.stopImmediatePropagation();
+        if(!nameInputField.value.trim()) {
+          nameInputField.setError();
+          return;
+        }
+
+        editPeer.nextBtn.disabled = true;
+        try {
+          const number = phoneNumberField.value.replace(/[\s-]/g, '');
+          const codeRaw = phoneCodeField.value.trim() || '+86';
+          const code = codeRaw.startsWith('+') ? codeRaw : '+' + codeRaw.replace(/\D/g, '');
+          await tab.managers.appUsersManager.localModeUpdateContact({
+            userId,
+            firstName: nameInputField.value.trim(),
+            lastName: lastNameInputField.value.trim(),
+            phone: number ? code + number : '',
+            username: usernameField.value.trim(),
+            premium: premium()
+          });
+
+          if(presenceTouched) {
+            const amount = Math.max(1, Math.floor(Number(presenceAmountField.value) || 1));
+            await tab.managers.appUsersManager.localModeSetUserStatus(userId, presence(), amount).catch(() => {});
+          }
+
+          if(noteInputField.isChanged()) {
+            await tab.managers.appProfileManager.updateUserNote(userId, noteInputField.richValue);
+          }
+        } catch(error) {
+          console.error(error);
+          toastNew({langPackKey: 'Error.AnError'});
+          editPeer.nextBtn.removeAttribute('disabled');
+          return;
+        }
+
+        tab.close();
+      }, {listenerSetter: tab.listenerSetter});
     }
 
     if(!isNew) {

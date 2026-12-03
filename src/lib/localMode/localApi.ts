@@ -4052,7 +4052,7 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
     });
 
     const updatedUsers: User.user[] = [];
-    for(const user of await LocalDb.getAllUser('users')) {
+    for(const user of await LocalDb.getAll<User.user>('users')) {
       if((user as any).emoji_status && removed.has(+(user as any).emoji_status.document_id)) {
         delete (user as any).emoji_status;
         await LocalDb.put('users', user);

@@ -14,7 +14,7 @@
  * moment.
  *
  * fix10 (C3): with `onPick` the same popup serves the bubble menu's
- * “更改发送时间” — prefilled with the message's current moment, and
+ * 「更改准确时间」 — prefilled with the message's current moment, and
  * Apply hands the chosen moment to the caller instead of touching
  * any override.
  */
@@ -31,12 +31,12 @@ function toInputValue(date: Date): string {
 export default function showLocalTimePickerPopup(options: {
   peerId: PeerId,
   managers: any,
-    onApply?: () => void,
+  onApply?: () => void,
   /** fix10 (C2): prefill when no override is stored — the date of
    * the pill that opened the picker */
   initialDate?: number,
   /** fix10 (C3): pick-a-moment mode (the bubble menu's
-   * “更改发送时间” — Apply hands the chosen moment back instead of
+   * 「更改准确时间」) — Apply hands the chosen moment back instead of
    * touching the peer's send-time override, and there is no Clear */
   onPick?: (dateSeconds: number) => void
 }): void {
@@ -44,20 +44,33 @@ export default function showLocalTimePickerPopup(options: {
     const context = useContext(PopupContext);
     const managers = options.managers;
 
-    const [value, setValue] = createSignal(toInputValue(
-      options.initialDate ? new Date(options.initialDate * 1000) : new Date()
-    ));
+    // * fix11 (C2/C3): the datetime input is deliberately NOT a
+    // * controlled Solid input anymore. Binding value={signal} with
+    // * an onInput writer made segment editing impossible: while the
+    // * user types into one segment (month/day/hour...), the native
+    // * editor reports intermediate states, the signal round-trip
+    // * wrote them back into input.value and wiped the editor —
+    // * the field read empty, Apply silently did nothing, and
+    // * neither the date (pill flow) nor the hour (bubble-menu
+    // * flow) could ever be changed by typing. The input is now
+    // * uncontrolled: seeded imperatively here and by the quick
+    // * buttons, and Apply reads input.value directly (as it
+    // * always did).
     const [hasOverride, setHasOverride] = createSignal(false);
     let input!: HTMLInputElement;
 
     onMount(async() => {
+      if(input) {
+        input.value = toInputValue(
+          options.initialDate ? new Date(options.initialDate * 1000) : new Date()
+        );
+      }
       if(options.onPick) {
         return;
       }
       const state = await managers.appMessagesManager.localModeGetMessageTimeOverride(options.peerId).catch(() => undefined);
       if(state?.date) {
         setHasOverride(true);
-        setValue(toInputValue(new Date(state.date * 1000)));
         if(input) input.value = toInputValue(new Date(state.date * 1000));
       }
     });
@@ -68,12 +81,12 @@ export default function showLocalTimePickerPopup(options: {
         return;
       }
       const seconds = Math.floor(parsed.getTime() / 1000);
-    if(options.onPick) {
-      options.onPick(seconds);
-      context.hide();
-      return;
-    }
-    await managers.appMessagesManager.localModeSetMessageTimeOverride(options.peerId, seconds).catch(() => {});
+      if(options.onPick) {
+        options.onPick(seconds);
+        context.hide();
+        return;
+      }
+      await managers.appMessagesManager.localModeSetMessageTimeOverride(options.peerId, seconds).catch(() => {});
       options.onApply?.();
       context.hide();
     };
@@ -85,9 +98,7 @@ export default function showLocalTimePickerPopup(options: {
     };
 
     const prefill = (date: Date) => {
-      const v = toInputValue(date);
-      setValue(v);
-      if(input) input.value = v;
+      if(input) input.value = toInputValue(date);
     };
 
     return (
@@ -101,8 +112,6 @@ export default function showLocalTimePickerPopup(options: {
             ref={input}
             type="datetime-local"
             class="local-time-input"
-            value={value()}
-            onInput={(e) => setValue(e.currentTarget.value)}
           />
           <div class="local-time-quick-row">
             <button

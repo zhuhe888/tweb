@@ -1310,7 +1310,7 @@ export class AppUsersManager extends AppManager {
   // * raw invokeApi from component code; on a real account the local
   // * branch never runs and these reject like any unhandled method.
 
-    /** Create a contact with name, premium flag and avatar in one go.
+  /** Create a contact with name, premium flag and avatar in one go.
    * fix10 (A1): creation ALWAYS mints a new user — the phase-3 upsert
    * options (userId / same-phone) are gone, so the assistant's Add
    * button can never rewrite the previously added contact again. The
@@ -1440,6 +1440,12 @@ export class AppUsersManager extends AppManager {
 
   public localModeGetBotToken() {
     return this.apiManager.invokeApi('localMode.getBotToken' as any, {} as any) as Promise<{token: string}>;
+  }
+
+  /** fix11 (G): factory reset — the data layer clears every local
+   * store and rebuilds the seed (self user + official icon sets). */
+  public localModeResetAll() {
+    return this.apiManager.invokeApi('localMode.resetAll' as any, {} as any) as Promise<any>;
   }
 
   /** Phase 3: register a downloaded pack (Bot API bytes) in the local

@@ -16996,6 +16996,21 @@
    "_": "langPackString",
    "key": "LocalMode.PackDeleted",
    "value": "已删除该包"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.ResetAll",
+   "value": "恢复初始状态"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.ResetAllDesc",
+   "value": "将清掉全部联系人、聊天记录和导入的图标，恢复到刚装好的样子（只剩你自己的账号和官方图标）。此操作不可恢复。"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.ResetAllConfirm",
+   "value": "恢复初始"
   }
  ]
 }

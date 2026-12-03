@@ -482,6 +482,18 @@ export default function showLocalAssistantPopup(): void {
           photoChanged = true;
         }
 
+        // * fix11 (A4): apply the presence selection with the minutes
+        // * input's value AS IT STANDS NOW. The prefill derived the
+        // * amount from the stored absolute was_online, so re-applying
+        // * an untouched selection keeps the same absolute time; an
+        // * edited number lands exactly (15 -> ~900s). 0 minutes is
+        // * "just now".
+        {
+          const kind = myPresence();
+          const amount = Math.max(0, Math.floor(Number(myPresenceAmount.value) || 0));
+          await managers.appUsersManager.localModeSetUserStatus(LOCAL_SELF_USER_ID as UserId, kind, amount);
+        }
+
         if(nameChanged || photoChanged) {
           // * Self's avatars must be re-driven after a rename, not only
           // * after a photo change (phase-2B fix). The initials avatars
@@ -505,13 +517,15 @@ export default function showLocalAssistantPopup(): void {
       saveBtn.disabled = false;
     };
 
-    const onSetPresence = async(kind: 'online' | 'minutesAgo') => {
+    // * fix11 (A4): the chips only SELECT the tier now. fix10 applied
+    // * the status the moment a chip was clicked, snapshotting the
+    // * minutes input at click time (still its default), so editing
+    // * the number afterwards and pressing Save never changed the
+    // * stored was_online (twtest15: input showed 15, stored delta
+    // * stayed ~64s). The save button applies the presence — reading
+    // * the input's CURRENT value — see onSaveProfile.
+    const onSetPresence = (kind: 'online' | 'minutesAgo') => {
       setMyPresence(kind);
-      try {
-        const amount = Math.max(1, Math.floor(Number(myPresenceAmount.value) || 1));
-        await managers.appUsersManager.localModeSetUserStatus(LOCAL_SELF_USER_ID as UserId, kind, amount);
-        toastNew({langPackKey: 'LocalMode.SavedToast'});
-      } catch(err) {}
     };
 
     // * ---------- section 4: status icons & pack import ----------
@@ -686,6 +700,46 @@ export default function showLocalAssistantPopup(): void {
       } catch(err) {}
     };
 
+    // * ---------- section 6: danger zone — factory reset (fix11 G) ----------
+    let resetBtn!: HTMLButtonElement;
+    const onResetAll = async() => {
+      try {
+        await confirmationPopup({
+          titleLangKey: 'LocalMode.ResetAll',
+          descriptionLangKey: 'LocalMode.ResetAllDesc',
+          button: {langKey: 'LocalMode.ResetAllConfirm', isDanger: true}
+        });
+      } catch(err) {
+        return;
+      }
+      resetBtn.disabled = true;
+      try {
+        // * the fact source first (worker side): every store cleared,
+        // * the seed rebuilt — see localMode.resetAll
+        await managers.appUsersManager.localModeResetAll();
+      } catch(err) {}
+      // * page side: the frontend cache db and the localStorage
+      // * slots. The cache db's delete can block on connections the
+      // * app itself holds open — race it with a timeout instead of
+      // * hanging the reset; a surviving cache is harmless because
+      // * every list is re-driven from the (now empty) fact source.
+      try {
+        await Promise.race([
+          new Promise<void>((resolve) => {
+            const req = indexedDB.deleteDatabase('tweb-account-1');
+            req.onsuccess = () => resolve();
+            req.onerror = () => resolve();
+            req.onblocked = () => resolve();
+          }),
+          new Promise<void>((resolve) => setTimeout(resolve, 1500))
+        ]);
+      } catch(err) {}
+      try {
+        localStorage.clear();
+      } catch(err) {}
+      location.reload();
+    };
+
     // * ---------- section 5: post a story ----------
     let storyBtn!: HTMLButtonElement;
     const onPostStory = () => {
@@ -715,6 +769,7 @@ export default function showLocalAssistantPopup(): void {
       attachClickEvent(packImportZipBtn, onImportPackZip, {listenerSetter});
       attachClickEvent(packImportSingleBtn, onImportSingleIcon, {listenerSetter});
       attachClickEvent(storyBtn, onPostStory, {listenerSetter});
+      attachClickEvent(resetBtn, onResetAll, {listenerSetter});
 
       attachClickEvent(replyPhotoBtn, () => {
         pickAnyFile('image/*', async(file) => {
@@ -1027,6 +1082,9 @@ export default function showLocalAssistantPopup(): void {
 
         <div class="local-mode-section-title">{i18n('LocalMode.PostStory')}</div>
         <button ref={storyBtn} class="btn-primary btn-color-primary local-mode-action">{i18n('LocalMode.PostStory')}</button>
+
+        <div class="local-mode-section-title">{i18n('LocalMode.ResetAll')}</div>
+        <button ref={resetBtn} class="btn-primary local-mode-action local-mode-danger">{i18n('LocalMode.ResetAll')}</button>
       </>
     );
   }

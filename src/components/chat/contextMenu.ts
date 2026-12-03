@@ -1006,12 +1006,24 @@ export default class ChatContextMenu {
       text: 'LocalMode.ChangeMessageTime',
       onClick: () => {
         const message = this.message as Message.message;
-        showLocalTimePickerPopup({
-          peerId: this.peerId,
+            // * fix11 (C3): capture the peer NOW — the menu clears
+            // * this.peerId when it closes (onClose cleanup), and the
+            // * picker's Apply fires seconds later; reading this.peerId
+            // * inside onPick yielded undefined, the API threw
+            // * LOCAL_MODE_BAD_PARAMS and the change silently never
+            // * landed (the real twtest15 break, behind the mid decoy).
+            const peerId = this.peerId;
+            showLocalTimePickerPopup({
+          peerId,
           managers: this.managers,
           initialDate: message.date,
           onPick: (date) => {
-            this.managers.appMessagesManager.localModeSetMessageDate(this.peerId, message.mid, date);
+            // * fix11 (C3): use the peer captured in onClick (this.peerId
+                // * is undefined by now) and the message's own 'id' — the
+                // * data layer keys records by it (see saveLocalMessage /
+                // * messageKey). Swallow failures here instead of leaking
+                // * an unhandledrejection pageerror.
+                this.managers.appMessagesManager.localModeSetMessageDate(peerId, (message as Message.message).id, date).catch(() => {});
           }
         });
       },

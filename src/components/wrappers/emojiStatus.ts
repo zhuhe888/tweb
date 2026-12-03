@@ -40,7 +40,14 @@ export default async function wrapEmojiStatus({
       div: container,
       width: size.width,
       height: size.height,
-      loop: 2,
+      // * Local mode (fix11, D): upstream passes loop: 2 — a status
+      // * icon plays twice and then rests on its last frame. For
+      // * video (webm) documents the counted replay is unreliable
+      // * (it is gated on the element's autoplay flag surviving the
+      // * animation group), so an imported webm status froze after a
+      // * single play. The local build loops status icons
+      // * continuously, as the user expects of a status icon.
+      loop: true,
       play: true,
       group: animationGroup || 'EMOJI-STATUS',
       loadPromises,

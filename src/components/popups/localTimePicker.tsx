@@ -1,14 +1,22 @@
 /*
  * Local mode (PC offline build) — the message time picker (fix7, D1).
  *
- * Opened from the clock button at the left of the chat composer (and
- * by clicking the reminder strip above the composer). Picking a date
- * and time stores the peer's message time override through the
- * localMode wrappers; from then on the data layer stamps every
- * message sent into this chat — own sends and switched ones alike —
- * with that moment instead of the current time, until the override
- * is cleared here or from the strip. "Yesterday" pre-fills the same
- * clock time one day earlier; "Now" pre-fills the current moment.
+ * fix10 (C1/C2): the composer's clock button and reminder strip are
+ * gone; the picker now opens from the chat's date pill (the day
+ * separator) — prefilled with the pill's date, or with the stored
+ * override when one is active. Picking a date and time stores the
+ * peer's message time override through the localMode wrappers; from
+ * then on the data layer stamps every message sent into this chat —
+ * own sends and switched ones alike — with that moment instead of
+ * the current time, until the override is cleared here (the Clear
+ * button is the back-to-real-time exit). "Yesterday" pre-fills the
+ * same clock time one day earlier; "Now" pre-fills the current
+ * moment.
+ *
+ * fix10 (C3): with `onPick` the same popup serves the bubble menu's
+ * “更改发送时间” — prefilled with the message's current moment, and
+ * Apply hands the chosen moment to the caller instead of touching
+ * any override.
  */
 
 import PopupElement, {createPopup, PopupContext} from '@components/popups/indexTsx';
@@ -23,17 +31,29 @@ function toInputValue(date: Date): string {
 export default function showLocalTimePickerPopup(options: {
   peerId: PeerId,
   managers: any,
-  onApply?: () => void
+    onApply?: () => void,
+  /** fix10 (C2): prefill when no override is stored — the date of
+   * the pill that opened the picker */
+  initialDate?: number,
+  /** fix10 (C3): pick-a-moment mode (the bubble menu's
+   * “更改发送时间” — Apply hands the chosen moment back instead of
+   * touching the peer's send-time override, and there is no Clear */
+  onPick?: (dateSeconds: number) => void
 }): void {
   function Inner() {
     const context = useContext(PopupContext);
     const managers = options.managers;
 
-    const [value, setValue] = createSignal(toInputValue(new Date()));
+    const [value, setValue] = createSignal(toInputValue(
+      options.initialDate ? new Date(options.initialDate * 1000) : new Date()
+    ));
     const [hasOverride, setHasOverride] = createSignal(false);
     let input!: HTMLInputElement;
 
     onMount(async() => {
+      if(options.onPick) {
+        return;
+      }
       const state = await managers.appMessagesManager.localModeGetMessageTimeOverride(options.peerId).catch(() => undefined);
       if(state?.date) {
         setHasOverride(true);
@@ -47,7 +67,13 @@ export default function showLocalTimePickerPopup(options: {
       if(!parsed || Number.isNaN(parsed.getTime())) {
         return;
       }
-      await managers.appMessagesManager.localModeSetMessageTimeOverride(options.peerId, Math.floor(parsed.getTime() / 1000)).catch(() => {});
+      const seconds = Math.floor(parsed.getTime() / 1000);
+    if(options.onPick) {
+      options.onPick(seconds);
+      context.hide();
+      return;
+    }
+    await managers.appMessagesManager.localModeSetMessageTimeOverride(options.peerId, seconds).catch(() => {});
       options.onApply?.();
       context.hide();
     };

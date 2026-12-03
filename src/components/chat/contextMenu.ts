@@ -4,6 +4,10 @@ import IS_TOUCH_SUPPORTED from '@environment/touchSupport';
 import Modes from '@config/modes';
 import ButtonMenu, {ButtonMenuItem, ButtonMenuItemOptions, ButtonMenuItemOptionsVerifiable, setButtonMenuItemDisabled} from '@components/buttonMenu';
 import showDeleteMessagesPopup from '@components/popups/deleteMessages';
+// * Local mode (PC offline build, fix10 C3): the 「更改准确时间」 menu
+// * item — gated by isLocalMode() at verify time, inert upstream
+import {isLocalMode} from '@lib/localMode/seed';
+import showLocalTimePickerPopup from '@components/popups/localTimePicker';
 import showPinMessagePopup from '@components/popups/unpinMessage';
 import {copyTextToClipboard} from '@helpers/clipboard';
 import showSendNowPopup from '@components/popups/sendNow';
@@ -991,6 +995,28 @@ export default class ChatContextMenu {
     };
 
     this.buttons = [this.createRateTranscriptionButton(), pollVoteRestrictionsButton, {
+      // * Local mode (fix10, C3): rewrite this message's exact time.
+      // * Sits in the same menu for every bubble kind — text, photo,
+      // * file and sticker alike (a sticker bubble reaches this menu
+      // * through the same pipeline; its documents only became real
+      // * stickers with the data-layer fix in localApi). Service
+      // * messages (call records, pins) are excluded: their date is
+      // * the event itself. Invisible outside local mode.
+      icon: 'edit',
+      text: 'LocalMode.ChangeMessageTime',
+      onClick: () => {
+        const message = this.message as Message.message;
+        showLocalTimePickerPopup({
+          peerId: this.peerId,
+          managers: this.managers,
+          initialDate: message.date,
+          onPick: (date) => {
+            this.managers.appMessagesManager.localModeSetMessageDate(this.peerId, message.mid, date);
+          }
+        });
+      },
+      verify: () => isLocalMode() && !!this.message && this.message._ === 'message'
+    }, {
       // an anchored ephemeral message looks like any other, so the menu says first whose version
       // it is — above the choice to revert it (desktop's `InsertPollMenuLabel`, Android's hint)
       regularText: i18n('Ephemeral.AnchoredAbout'),

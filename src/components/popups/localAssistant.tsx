@@ -10,26 +10,30 @@
  * never through a raw invokeApi.
  *
  * Sections:
- * 1. New / edit contact: name, phone split into country code + number
- *    (phase 3), a Premium toggle and a picked avatar, applied in one
- *    localMode.createContact call. When a private chat is open behind
- *    the popup, the form is prefilled with that contact and saving
- *    upserts the same record (same phone, or the exact user id) — the
- *    new name / Premium / avatar overwrite the old ones, the dialog
- *    and its history are untouched.
+ * 1. New contact: name, phone split into country code + number
+ *   (phase 3), username, presence tier, a Premium toggle and a
+ *   picked avatar, applied in one localMode.createContact call.
+ *   fix10 (A1/A2): this form ONLY creates — it is never prefilled
+ *   with an existing contact and never edits one (the phase-3
+ *   upsert prefill silently rewrote the previously added contact;
+ *   the rule is revoked). Editing a contact lives on the profile
+ *   card's pencil (localMode.updateContact).
  * 2. Speak as the other side: into the chat open behind the popup.
- *    Private chats speak as the peer; group chats pick a member first
- *    (phase 3). Text plus photo / file / voice attachments, all through
- *    localMode.injectPeerMessage with a media descriptor.
- * 3. My profile: name, Premium toggle, avatar — plus (phase 3) my
- *    presence (online / offline / recently), saved through
- *    localMode.setUserStatus.
- * 4. Status icons & packs (phase 3): one import box for both link
- *    kinds — t.me/addstickers/<name> lands in the sticker panel,
- *    t.me/addemoji/<name> becomes status icons / custom emoji. The
- *    download runs here with the Bot token stored in the local dataset
- *    (setting above the box); the icon grid below applies an icon to
- *    myself or to the contact whose chat is open.
+ *   Private chats speak as the peer; group chats pick a member first
+ *   (phase 3). Text plus photo / file / voice attachments, all through
+ *   localMode.injectPeerMessage with a media descriptor.
+ * 3. My profile: name, phone (country code + number), username,
+ *   Premium toggle, avatar — plus (fix10, A4) my presence as
+ *   online / N-minutes-ago, saved through localMode.setUserStatus;
+ *   phone and username go through localMode.updateContact.
+ * 4. Status icons & packs: fix10 (A5) removed the in-app Bot-token
+ *   parsing entirely (parsing lives in the web packtool now). What
+ *   remains is offline import — from a folder, from a zip, or a
+ *   single loose file — and the icon sets as MENUS: the official
+ *   built-ins as one menu, one menu per imported pack, one for the
+ *   single files. A menu opens to its icons; right-clicking a menu
+ *   deletes that pack (official excluded). Picking an icon applies
+ *   it to myself or to the contact whose chat is open.
  * 5. Post a story (phase 3, minimal): one photo, viewable on profiles
  *    through the native stories pipeline.
  *
@@ -41,6 +45,7 @@
  */
 
 import PopupElement, {createPopup, PopupContext} from '@components/popups/indexTsx';
+import confirmationPopup from '@components/confirmationPopup';
 import {createSignal, For, onCleanup, onMount, Show, untrack, useContext} from 'solid-js';
 import InputField from '@components/inputField';
 import {avatarNew} from '@components/avatarNew';
@@ -55,7 +60,7 @@ import {hotReloadGuard} from '@lib/solidjs/hotReloadGuardProvider';
 import {NULL_PEER_ID} from '@appManagers/constants';
 import {LOCAL_SELF_USER_ID} from '@lib/localMode/constants';
 import {updateLocalSeedSlot} from '@lib/localMode/seed';
-import {buildPackImportFromFolder} from '@lib/localMode/packFolder';
+import {assertPackFolderPicked, buildPackImportFromFolder, buildPackImportFromZipBytes} from '@lib/localMode/packFolder';
 
 type PickedPhoto = {bytes: ArrayBuffer, mime: string};
 
@@ -128,7 +133,12 @@ function pickAnyFile(accept: string, onPicked: (file: File) => void) {
 /** fix6: folder picker for the offline pack import — same one-shot
  * discipline as pickAnyFile. webkitdirectory hands over the whole
  * folder (manifest.json + sticker files); the callback receives every
- * file with its bare name. */
+ * file with its bare name.
+ * fix9: the callback now fires even when the dialog hands back ZERO
+ * files — the old `if(files.length)` guard swallowed that case whole
+ * (no toast, no error, the import simply never happened, which is
+ * exactly what the user hit on his machine). The handler decides
+ * what an empty pick means (assertPackFolderPicked). */
 function pickPackFolder(onPicked: (files: File[]) => void) {
   const input = document.createElement('input');
   input.type = 'file';
@@ -140,9 +150,7 @@ function pickPackFolder(onPicked: (files: File[]) => void) {
     }
     fired = true;
     const files = input.files ? [...input.files] : [];
-    if(files.length) {
-      onPicked(files);
-    }
+    onPicked(files);
   });
   input.click();
 }
@@ -241,7 +249,6 @@ export default function showLocalAssistantPopup(): void {
 
     const [contactPremium, setContactPremium] = createSignal(false);
     const [contactPhotoPreview, setContactPhotoPreview] = createSignal<string>();
-    const [editingUserId, setEditingUserId] = createSignal<number | undefined>(undefined);
     let contactPhoto: PickedPhoto | undefined;
     let createBtn!: HTMLButtonElement;
 
@@ -265,16 +272,16 @@ export default function showLocalAssistantPopup(): void {
         const code = codeRaw.startsWith('+') ? codeRaw : '+' + codeRaw.replace(/\D/g, '');
         const phone = number ? code + number : undefined;
 
+        // * fix10 (A1): no userId is ever passed — creation is
+        // * always a brand-new contact, even when the phone number
+        // * matches an existing one
         const user = await managers.appUsersManager.localModeCreateContact({
           firstName: contactFirstName.value.trim(),
           lastName: contactLastName.value.trim() || undefined,
           phone,
-          // * fix7 (D2): always submitted — an empty field clears a
-          // * stored username on edit
           username: contactUsername.value.trim(),
           premium: contactPremium(),
-          photo: contactPhoto,
-          userId: editingUserId() as UserId | undefined
+          photo: contactPhoto
         });
 
         // * fix7 (D3): apply the presence tier when the row was used
@@ -392,11 +399,42 @@ export default function showLocalAssistantPopup(): void {
     });
     myAvatar.node.classList.add('avatar-placeholder');
 
+    // * fix10 (A4): my phone (country code + number, the same split
+    // * as the contact form) and my username join the profile section
+    const myCountryCode = new InputField({
+      label: 'LocalMode.CountryCode',
+      name: 'local-mode-my-country-code',
+      maxLength: 6
+    });
+    myCountryCode.container.classList.add('local-mode-phone-code');
+
+    const myPhoneNumber = new InputField({
+      label: 'LocalMode.PhoneNumber',
+      name: 'local-mode-my-phone-number',
+      maxLength: 24
+    });
+    myPhoneNumber.container.classList.add('local-mode-phone-number');
+
+    const myUsername = new InputField({
+      label: 'LocalMode.Username',
+      name: 'local-mode-my-username',
+      maxLength: 32
+    });
+
     const [myPremium, setMyPremium] = createSignal(true);
     const [myPhotoPreview, setMyPhotoPreview] = createSignal<string>();
-    const [myPresence, setMyPresence] = createSignal<'online' | 'offline' | 'recently'>('online');
+    // * fix10 (A4): my presence is online / N-minutes-ago — the same
+    // * buildUserStatus construction the contact tiers use, so the
+    // * topbar and profile render it identically
+    const [myPresence, setMyPresence] = createSignal<'online' | 'minutesAgo'>('online');
+    const myPresenceAmount = new InputField({
+      label: 'LocalMode.Presence',
+      name: 'local-mode-my-presence-amount',
+      maxLength: 4
+    });
+    myPresenceAmount.container.classList.add('local-mode-presence-amount');
     let myPhoto: PickedPhoto | undefined;
-    let myOriginal: {firstName: string, lastName: string, premium: boolean} | undefined;
+    let myOriginal: {firstName: string, lastName: string, premium: boolean, phone: string, username: string} | undefined;
     let saveBtn!: HTMLButtonElement;
 
     const onSaveProfile = async() => {
@@ -418,6 +456,23 @@ export default function showLocalAssistantPopup(): void {
 
         if(premium !== myOriginal.premium) {
           await managers.appUsersManager.localModeSetUserPremium(LOCAL_SELF_USER_ID as UserId, premium);
+        }
+
+        // * fix10 (A4): phone + username ride the in-place editor —
+        // * only when they actually changed, and an emptied field
+        // * clears the stored value
+        const myNumber = myPhoneNumber.value.replace(/[\s-]/g, '');
+        const myCodeRaw = myCountryCode.value.trim() || '+86';
+        const myCode = myCodeRaw.startsWith('+') ? myCodeRaw : '+' + myCodeRaw.replace(/\D/g, '');
+        const phone = myNumber ? myCode + myNumber : '';
+        const username = myUsername.value.trim().replace(/^@+/, '');
+        if(phone !== myOriginal.phone || username !== myOriginal.username) {
+          await managers.appUsersManager.localModeUpdateContact({
+            userId: LOCAL_SELF_USER_ID as UserId,
+            phone,
+            username
+          });
+          myOriginal = {...myOriginal, phone, username};
         }
 
         let photoChanged = false;
@@ -444,143 +499,103 @@ export default function showLocalAssistantPopup(): void {
         }
 
         updateLocalSeedSlot({firstName, lastName, isPremium: premium});
-        myOriginal = {firstName, lastName, premium};
+        myOriginal = {firstName, lastName, premium, phone: myOriginal.phone, username: myOriginal.username};
         toastNew({langPackKey: 'LocalMode.SavedToast'});
       } catch(err) {}
       saveBtn.disabled = false;
     };
 
-    const onSetPresence = async(kind: 'online' | 'offline' | 'recently') => {
+    const onSetPresence = async(kind: 'online' | 'minutesAgo') => {
       setMyPresence(kind);
       try {
-        await managers.appUsersManager.localModeSetUserStatus(LOCAL_SELF_USER_ID as UserId, kind);
+        const amount = Math.max(1, Math.floor(Number(myPresenceAmount.value) || 1));
+        await managers.appUsersManager.localModeSetUserStatus(LOCAL_SELF_USER_ID as UserId, kind, amount);
         toastNew({langPackKey: 'LocalMode.SavedToast'});
       } catch(err) {}
     };
 
     // * ---------- section 4: status icons & pack import ----------
-    const botTokenField = new InputField({
-      label: 'LocalMode.BotToken',
-      name: 'local-mode-bot-token',
-      maxLength: 128
-    });
-
-    const packLinkField = new InputField({
-      label: 'LocalMode.PackLink',
-      name: 'local-mode-pack-link',
-      maxLength: 256
-    });
-
-    const [icons, setIcons] = createSignal<{document_id: number, alt: string}[]>([]);
+    // * fix10 (A5): the in-app Bot-token parsing is REMOVED (token
+    // * field, link field and the online import are gone — parsing
+    // * lives in the web packtool). Import is offline only: folder,
+    // * zip, or a single loose file. The icon list is a menu of
+    // * sets; a set's icons show only when its menu is opened.
+    type IconSetGroup = {
+      name: string,
+      title: string,
+      kind: 'stickers' | 'emoji',
+      builtin: boolean,
+      icons: {document_id: number, alt: string, file_name?: string}[]
+    };
+    const [iconSets, setIconSets] = createSignal<IconSetGroup[]>([]);
+    const [expandedSet, setExpandedSet] = createSignal<string | undefined>(undefined);
     const [iconTarget, setIconTarget] = createSignal<'self' | 'peer'>('self');
     const [currentIcon, setCurrentIcon] = createSignal<number | undefined>(undefined);
-    let tokenSaveBtn!: HTMLButtonElement;
-    let packImportBtn!: HTMLButtonElement;
     let packImportFolderBtn!: HTMLButtonElement;
+    let packImportZipBtn!: HTMLButtonElement;
+    let packImportSingleBtn!: HTMLButtonElement;
 
     const refreshIcons = async() => {
-      const list = await managers.appUsersManager.localModeListEmojiIcons().catch(() => []);
+      const list = await managers.appUsersManager.localModeListEmojiIconSets().catch(() => []);
       if(middleware()) {
-        setIcons(list || []);
+        setIconSets(list || []);
       }
     };
 
-    const onSaveToken = async() => {
-      tokenSaveBtn.disabled = true;
-      try {
-        await managers.appUsersManager.localModeSetBotToken(botTokenField.value.trim());
-        toastNew({langPackKey: 'LocalMode.SavedToast'});
-      } catch(err) {}
-      tokenSaveBtn.disabled = false;
-    };
-
-    const onImportPack = async() => {
-      const link = packLinkField.value.trim();
-      const match = link.match(/(addstickers|addemoji)\/([A-Za-z0-9_]+)/);
-      if(!match) {
-        packLinkField.setError();
-        // * fix8 (defect 6b): the red field alone read as "no
-        // * feedback at all" in twtest13 — every early return in
-        // * this handler now also raises a toast, like the
-        // * missing-token branch below already did
-        toastNew({langPackKey: 'LocalMode.NeedPackLink'});
+    // * fix10 (A5): right-click on a set menu deletes the whole
+    // * pack (the data layer removes its documents, files and any
+    // * emoji_status pointing at them). The official menu refuses.
+    const onDeleteIconSet = async(group: IconSetGroup) => {
+      if(group.builtin) {
+        toastNew({langPackKey: 'LocalMode.OfficialNotDeletable'});
         return;
       }
-      const token = botTokenField.value.trim();
-      if(!token) {
-        toastNew({langPackKey: 'LocalMode.NeedBotToken'});
-        return;
-      }
-
-      packImportBtn.disabled = true;
       try {
-        const kind = match[1] === 'addemoji' ? 'emoji' as const : 'stickers' as const;
-        const name = match[2];
-        const api = async(method: string, body: any) => {
-          const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify(body)
-          });
-          const json = await res.json();
-          if(!json.ok) {
-            throw new Error(json.description || method);
-          }
-          return json.result;
-        };
-
-        const set = await api('getStickerSet', {name});
-        const items: {bytes: ArrayBuffer, mime: string, alt?: string, width?: number, height?: number}[] = [];
-        for(const sticker of set.stickers || []) {
-          const file = await api('getFile', {file_id: sticker.file_id});
-          const fileRes = await fetch(`https://api.telegram.org/file/bot${token}/${file.file_path}`);
-          if(!fileRes.ok) {
-            throw new Error('getFile download failed');
-          }
-          const bytes = await fileRes.arrayBuffer();
-          const ext = (file.file_path || '').split('.').pop()?.toLowerCase();
-          const mime = ext === 'tgs' ? 'application/x-tgsticker' :
-            ext === 'webm' ? 'video/webm' :
-            ext === 'mp4' ? 'video/mp4' :
-            ext === 'png' ? 'image/png' : 'image/webp';
-          items.push({bytes, mime, alt: sticker.emoji, width: sticker.width, height: sticker.height});
-        }
-
-        await managers.appUsersManager.localModeImportPack({
-          name,
-          title: set.title || name,
-          kind,
-          items
+        await confirmationPopup({
+          titleLangKey: 'LocalMode.DeletePack',
+          descriptionLangKey: 'LocalMode.DeletePackDesc',
+          button: {langKey: 'Delete', isDanger: true}
         });
-        packLinkField.value = '';
-        toastNew({langPackKey: 'LocalMode.PackImported'});
+      } catch(err) {
+        return;
+      }
+      try {
+        await managers.appUsersManager.localModeDeleteEmojiIconSet(group.name);
+        if(expandedSet() === group.name) {
+          setExpandedSet(undefined);
+        }
+        const self = await managers.appUsersManager.getSelf().catch(() => undefined);
+        if(self && middleware()) {
+          setCurrentIcon((self as any).emoji_status?.document_id);
+        }
+        toastNew({langPackKey: 'LocalMode.PackDeleted'});
         await refreshIcons();
       } catch(err) {
-        // * fix7 (C3): toastNew only understands langPackKey — passing
-        // * a raw text rendered an EMPTY toast (twtest12). Raw error
-        // * strings go through toast(), which takes the string itself.
         toast(String((err as Error)?.message || err));
       }
-      packImportBtn.disabled = false;
     };
 
-    // * fix6: offline pack import — the same payload the online path
-    // * builds after its fetch round, assembled from a local pack
-    // * folder (manifest.json + sticker files) by the shared
-    // * buildPackImportFromFolder, and handed to the SAME
-    // * localModeImportPack storage path, so the pack lists, applies
-    // * and persists exactly like an online one. Validation errors
-    // * carry Chinese messages and are toasted verbatim.
+    // * fix6: offline pack import — the payload is assembled from a
+    // * local pack folder (manifest.json + sticker files) by the
+    // * shared buildPackImportFromFolder and handed to the
+    // * localModeImportPack storage path. Validation errors carry
+    // * Chinese messages and are toasted verbatim.
     const onImportPackFolder = () => {
       pickPackFolder(async(files) => {
         packImportFolderBtn.disabled = true;
         try {
+          // * fix9: an empty pick (the directory dialog handed back
+          // * no files) is an explicit error now, not silence
+          assertPackFolderPicked(files);
           const payload = await buildPackImportFromFolder(files.map((file) => ({
             name: file.name,
             getBytes: () => file.arrayBuffer()
           })));
-          await managers.appUsersManager.localModeImportPack(payload);
-          toastNew({langPackKey: 'LocalMode.PackImported'});
+          const imported = await managers.appUsersManager.localModeImportPack(payload);
+          // * fix9: the success toast names the pack and the count —
+          // * the generic 'Pack imported' langPackKey left the user
+          // * unable to tell whether anything actually landed
+          toast(`已导入「${imported.title || payload.title}」，共 ${imported.count} 个图标`);
           await refreshIcons();
         } catch(err) {
           // * fix7 (C3): same empty-toast defect as the online path —
@@ -590,6 +605,72 @@ export default function showLocalAssistantPopup(): void {
           toast(String((err as Error)?.message || err));
         }
         packImportFolderBtn.disabled = false;
+      });
+    };
+
+        // * fix9: zip-pack import — the packtool download IS a zip, and
+    // * the single-file picker (pickAnyFile, the same one stories and
+    // * reply media use) is a proven path on the user's machine,
+    // * while the webkitdirectory folder dialog is not. The zip is
+    // * unpacked in memory by buildPackImportFromZipBytes and lands
+    // * through the SAME localModeImportPack storage path, with the
+    // * same named-count success toast as the folder entry.
+    const onImportPackZip = () => {
+      pickAnyFile('.zip', async(file) => {
+        packImportZipBtn.disabled = true;
+        try {
+          const payload = await buildPackImportFromZipBytes(new Uint8Array(await file.arrayBuffer()));
+          const imported = await managers.appUsersManager.localModeImportPack(payload);
+          toast(`已导入「${imported.title || payload.title}」，共 ${imported.count} 个图标`);
+          await refreshIcons();
+        } catch(err) {
+          toast(String((err as Error)?.message || err));
+        }
+        packImportZipBtn.disabled = false;
+      });
+    };
+
+    // * fix10 (A5): single-file import — one loose sticker / emoji
+    // * file with no manifest joins the 「单个文件」 set through
+    // * localModeImportSingleIcon; importing the same file again is
+    // * reported as already-there instead of duplicating the icon.
+    // * The mime comes from the extension (a .tgs picked on Windows
+    // * reports an empty File.type), and image dimensions are probed
+    // * for the static formats so the document gets a real size.
+    const onImportSingleIcon = () => {
+      pickAnyFile('.tgs,.webm,.webp,.png,.mp4', async(file) => {
+        packImportSingleBtn.disabled = true;
+        try {
+          const bytes = await file.arrayBuffer();
+          const ext = file.name.split('.').pop()?.toLowerCase();
+          const mime = ext === 'tgs' ? 'application/x-tgsticker' :
+            ext === 'webm' ? 'video/webm' :
+            ext === 'mp4' ? 'video/mp4' :
+            ext === 'png' ? 'image/png' : 'image/webp';
+          let width: number | undefined, height: number | undefined;
+          if(mime.startsWith('image/')) {
+            try {
+              const bitmap = await createImageBitmap(file);
+              width = bitmap.width;
+              height = bitmap.height;
+            } catch(err) {}
+          }
+          const result = await managers.appUsersManager.localModeImportSingleIcon({
+            bytes,
+            mime,
+            fileName: file.name,
+            width,
+            height
+          });
+          toast(result.added ?
+            `已导入「单个文件」，共 ${result.count} 个图标` :
+            '这个文件已经在「单个文件」里了');
+          setExpandedSet('LocalSingleFiles');
+          await refreshIcons();
+        } catch(err) {
+          toast(String((err as Error)?.message || err));
+        }
+        packImportSingleBtn.disabled = false;
       });
     };
 
@@ -630,9 +711,9 @@ export default function showLocalAssistantPopup(): void {
       attachClickEvent(createBtn, onCreateContact, {listenerSetter});
       attachClickEvent(replyBtn, onSendReply, {listenerSetter});
       attachClickEvent(saveBtn, onSaveProfile, {listenerSetter});
-      attachClickEvent(tokenSaveBtn, onSaveToken, {listenerSetter});
-      attachClickEvent(packImportBtn, onImportPack, {listenerSetter});
       attachClickEvent(packImportFolderBtn, onImportPackFolder, {listenerSetter});
+      attachClickEvent(packImportZipBtn, onImportPackZip, {listenerSetter});
+      attachClickEvent(packImportSingleBtn, onImportSingleIcon, {listenerSetter});
       attachClickEvent(storyBtn, onPostStory, {listenerSetter});
 
       attachClickEvent(replyPhotoBtn, () => {
@@ -672,8 +753,10 @@ export default function showLocalAssistantPopup(): void {
         });
       }, {listenerSetter});
 
-      // * resolve the chat open behind the popup once: it pre-fills the
-      // * contact form (edit), targets section 2 and the icon picker
+      // * resolve the chat open behind the popup once: it targets
+      // * section 2 and the icon picker. fix10 (A1/A2): it no longer
+      // * pre-fills section 1 — the create form always starts blank
+      // * and always creates, whatever chat is open behind the popup
       const peerIdRaw = hotReloadGuard.appImManager.chat?.peerId;
       if(peerIdRaw !== undefined && peerIdRaw !== NULL_PEER_ID && +peerIdRaw !== LOCAL_SELF_USER_ID) {
         setOpenPeerId(+peerIdRaw);
@@ -683,37 +766,6 @@ export default function showLocalAssistantPopup(): void {
             const name = [user.first_name, user.last_name].filter(Boolean).join(' ');
             setOpenPeerName(name);
             setReplyTarget({kind: 'user', peerId: +peerIdRaw, name});
-
-            // * prefill section 1 as an edit of this contact
-            setEditingUserId(+user.id);
-            contactFirstName.value = user.first_name || '';
-            contactLastName.value = user.last_name || '';
-            const split = splitPhone(user.phone);
-            contactCountryCode.value = split.code;
-            contactPhoneNumber.value = split.number;
-            // * fix7 (D2/D3): prefill the username and show the
-            // * stored presence tier (display only — the tier is
-            // * applied on save solely when the row was touched)
-            contactUsername.value = (user as any).username || '';
-            const status = (user as any).status;
-            if(status?._ === 'userStatusOnline') {
-              setContactPresence('online');
-            } else if(status?._ === 'userStatusOffline' && status.was_online) {
-              const delta = Math.max(0, Math.floor(Date.now() / 1000) - status.was_online);
-              if(delta < 60) {
-                setContactPresence('justNow');
-              } else if(delta < 3600) {
-                setContactPresence('minutesAgo');
-                contactPresenceAmount.value = String(Math.max(1, Math.round(delta / 60)));
-              } else {
-                setContactPresence('hoursAgo');
-                contactPresenceAmount.value = String(Math.max(1, Math.round(delta / 3600)));
-              }
-            } else {
-              setContactPresence('longAgo');
-            }
-            setContactPremium(!!user.pFlags.premium);
-            contactAvatar.render({peerTitle: name});
           }, () => {});
         } else {
           const chatId = -+peerIdRaw;
@@ -739,22 +791,33 @@ export default function showLocalAssistantPopup(): void {
         myLastName.value = user.last_name || '';
         setMyPremium(!!user.pFlags.premium);
         setCurrentIcon((user as any).emoji_status?.document_id);
-        const statusKind = (user.status as any)?._;
-        setMyPresence(statusKind === 'userStatusOffline' ? 'offline' :
-          statusKind === 'userStatusRecently' ? 'recently' : 'online');
+        // * fix10 (A4): prefill my phone / username, and show the
+        // * stored presence in the online / minutes-ago shape
+        const mySplit = splitPhone((user as any).phone);
+        myCountryCode.value = mySplit.code;
+        myPhoneNumber.value = mySplit.number;
+        myUsername.value = (user as any).username || '';
+        const status = (user as any).status;
+        if(status?._ === 'userStatusOffline' && status.was_online) {
+          setMyPresence('minutesAgo');
+          const delta = Math.max(0, Math.floor(Date.now() / 1000) - status.was_online);
+          myPresenceAmount.value = String(Math.max(1, Math.round(delta / 60)));
+        } else if(status?._ === 'userStatusOnline') {
+          setMyPresence('online');
+        } else {
+          setMyPresence('minutesAgo');
+        }
         myOriginal = {
           firstName: user.first_name || '',
           lastName: user.last_name || '',
-          premium: !!user.pFlags.premium
+          premium: !!user.pFlags.premium,
+          phone: (user as any).phone || '',
+          username: (user as any).username || ''
         };
       }, () => {});
 
-      managers.appUsersManager.localModeGetBotToken().then((result) => {
-        if(!middleware() || !result?.token) return;
-        botTokenField.value = result.token;
-      }, () => {});
-
       contactCountryCode.value = '+86';
+      myCountryCode.value = '+86';
       refreshIcons();
     });
 
@@ -882,6 +945,11 @@ export default function showLocalAssistantPopup(): void {
           {myFirstName.container}
           {myLastName.container}
         </div>
+        <div class="local-mode-phone-row">
+          {myCountryCode.container}
+          {myPhoneNumber.container}
+        </div>
+        {myUsername.container}
         <RowTsx class="local-mode-toggle-row">
           <RowTsx.CheckboxFieldToggle>
             <CheckboxFieldTsx toggle signal={[myPremium, setMyPremium]} />
@@ -896,22 +964,19 @@ export default function showLocalAssistantPopup(): void {
             onClick={() => onSetPresence('online')}
           >{i18n('LocalMode.PresenceOnline')}</button>
           <button
-            class={`btn-primary ${myPresence() === 'offline' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`}
-            onClick={() => onSetPresence('offline')}
-          >{i18n('LocalMode.PresenceOffline')}</button>
-          <button
-            class={`btn-primary ${myPresence() === 'recently' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`}
-            onClick={() => onSetPresence('recently')}
-          >{i18n('LocalMode.PresenceRecently')}</button>
+            class={`btn-primary ${myPresence() === 'minutesAgo' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`}
+            onClick={() => onSetPresence('minutesAgo')}
+          >{i18n('LocalMode.PresenceMinutesAgo')}</button>
         </div>
 
+        <Show when={myPresence() === 'minutesAgo'}>
+          {myPresenceAmount.container}
+        </Show>
+
         <div class="local-mode-section-title">{i18n('LocalMode.StatusIcon')}</div>
-        {botTokenField.container}
-        <div class="local-mode-hint">{i18n('LocalMode.BotTokenHint')}</div>
-        <button ref={tokenSaveBtn} class="btn-primary btn-transparent local-mode-action">{i18n('Save')}</button>
-        {packLinkField.container}
-        <button ref={packImportBtn} class="btn-primary btn-color-primary local-mode-action">{i18n('LocalMode.PackImport')}</button>
-        <button ref={packImportFolderBtn} class="btn-primary btn-transparent local-mode-action">{i18n('LocalMode.PackImportFolder')}</button>
+        <button ref={packImportFolderBtn} class="btn-primary btn-transparent local-mode-action">{i18n('LocalMode.PackImportFolder')}
+        <button ref={packImportZipBtn} class="btn-primary btn-transparent local-mode-action">{i18n('LocalMode.PackImportZip')}</button>
+        <button ref={packImportSingleBtn} class="btn-primary btn-transparent local-mode-action">{i18n('LocalMode.PackImportSingle')}</button>
         <div class="local-mode-icon-target-row">
           <button
             class={`btn-primary ${iconTarget() === 'self' ? 'btn-color-primary' : 'btn-transparent'} local-mode-presence`}
@@ -923,19 +988,39 @@ export default function showLocalAssistantPopup(): void {
             onClick={() => setIconTarget('peer')}
           >{openPeerName() || i18n('LocalMode.ReplyAsPeer')}</button>
         </div>
-        <div class="local-mode-icon-grid">
-          <button class="local-mode-icon-cell local-mode-icon-clear" onClick={() => onPickIcon(undefined)}>
-            {i18n('LocalMode.ClearIcon')}
-          </button>
-          <For each={icons()}>
-            {(icon) => (
-              <button
-                class={`local-mode-icon-cell ${currentIcon() === icon.document_id && iconTarget() === 'self' ? 'is-current' : ''}`}
-                title={icon.alt}
-                onClick={() => onPickIcon(icon.document_id)}
-              >
-                {icon.alt}
-              </button>
+        <button class="local-mode-icon-cell local-mode-icon-clear" onClick={() => onPickIcon(undefined)}>
+          {i18n('LocalMode.ClearIcon')}
+        </button>
+        <div class="local-mode-icon-sets">
+          <For each={iconSets()}>
+            {(group) => (
+              <div class="local-mode-icon-set">
+                <button
+                  class="btn-primary btn-transparent local-mode-icon-set-header"
+                  onClick={() => setExpandedSet(expandedSet() === group.name ? undefined : group.name)}
+                  onContextMenu={(e: MouseEvent) => {
+                    e.preventDefault();
+                    onDeleteIconSet(group);
+                  }}
+                >
+                  {group.title}（{group.icons.length}）
+                </button>
+                <Show when={expandedSet() === group.name}>
+                  <div class="local-mode-icon-grid">
+                    <For each={group.icons}>
+                      {(icon) => (
+                        <button
+                          class={`local-mode-icon-cell ${currentIcon() === icon.document_id && iconTarget() === 'self' ? 'is-current' : ''}`}
+                          title={icon.alt || icon.file_name || ''}
+                          onClick={() => onPickIcon(icon.document_id)}
+                        >
+                          {icon.alt || icon.file_name || '⭐'}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              </div>
             )}
           </For>
         </div>

@@ -1310,22 +1310,21 @@ export class AppUsersManager extends AppManager {
   // * raw invokeApi from component code; on a real account the local
   // * branch never runs and these reject like any unhandled method.
 
-  /** Create a contact with name, premium flag and avatar in one go. The
-   * returned user is saved through the usual pipeline, so titles, stars
-   * and avatars render everywhere; the dialog itself is materialized by
-   * the local layer (reloadConversation). */
+    /** Create a contact with name, premium flag and avatar in one go.
+   * fix10 (A1): creation ALWAYS mints a new user — the phase-3 upsert
+   * options (userId / same-phone) are gone, so the assistant's Add
+   * button can never rewrite the previously added contact again. The
+   * returned user is saved through the usual pipeline, so titles,
+   * stars and avatars render everywhere; the dialog itself is
+   * materialized by the local layer (reloadConversation). */
   public localModeCreateContact(options: {
     firstName: string,
     lastName?: string,
     phone?: string,
-    /** fix7 (D2): the contact's username — provided on every
-     * assistant save, an empty string clears a stored one */
+    /** fix7 (D2): the contact's username */
     username?: string,
     premium?: boolean,
-    photo?: {bytes: ArrayBuffer, mime: string},
-    /** phase 3: when set, the call upserts this exact contact record
-     * (the assistant's edit-prefill path), even without a phone */
-    userId?: UserId
+    photo?: {bytes: ArrayBuffer, mime: string}
   }) {
     return this.apiManager.invokeApi('localMode.createContact' as any, {
       first_name: options.firstName,
@@ -1333,11 +1332,37 @@ export class AppUsersManager extends AppManager {
       phone: options.phone,
       username: options.username,
       premium: options.premium,
-      photo: options.photo,
-      user_id: options.userId
+      photo: options.photo
     } as any).then((user: MTUser) => {
       this.saveApiUser(user);
       this.onContactUpdated(user.id, true);
+      return user;
+    });
+  }
+
+  /** fix10 (A3/A4): edit an existing dataset user in place — the
+   * profile card pencil's save (name / surname / phone / username /
+   * premium) and the self-profile phone + username fields. A provided
+   * username is stored bare, an empty one clears it; the refreshed
+   * user goes through saveApiUser so the profile card and the chat
+   * topbar subtitle re-render from the same object. */
+  public localModeUpdateContact(options: {
+    userId: UserId,
+    firstName?: string,
+    lastName?: string,
+    phone?: string,
+    username?: string,
+    premium?: boolean
+  }) {
+    return this.apiManager.invokeApi('localMode.updateContact' as any, {
+      user_id: options.userId,
+      first_name: options.firstName,
+      last_name: options.lastName,
+      phone: options.phone,
+      username: options.username,
+      premium: options.premium
+    } as any).then((user: MTUser) => {
+      this.saveApiUser(user);
       return user;
     });
   }
@@ -1439,6 +1464,53 @@ export class AppUsersManager extends AppManager {
   public localModeListEmojiIcons() {
     return this.apiManager.invokeApi('localMode.listEmojiIcons' as any, {} as any) as
       Promise<{document_id: number, alt: string}[]>;
+  }
+
+  /** fix10 (A5): the assistant's icon section, grouped by set — the
+   * official built-ins as one builtin group, then one group per
+   * imported pack (the single-file set among them). */
+  public localModeListEmojiIconSets() {
+    return this.apiManager.invokeApi('localMode.listEmojiIconSets' as any, {} as any) as
+      Promise<{
+        name: string,
+        title: string,
+        kind: 'stickers' | 'emoji',
+        builtin: boolean,
+        icons: {document_id: number, alt: string, file_name?: string}[]
+      }[]>;
+  }
+
+  /** fix10 (A5): import one loose file as a status icon; it joins the
+   * 「单个文件」 set and re-importing the same bytes adds nothing. */
+  public localModeImportSingleIcon(options: {
+    bytes: ArrayBuffer,
+    mime: string,
+    fileName?: string,
+    width?: number,
+    height?: number
+  }) {
+    return this.apiManager.invokeApi('localMode.importSingleIcon' as any, {
+      bytes: options.bytes,
+      mime: options.mime,
+      file_name: options.fileName,
+      width: options.width,
+      height: options.height
+    } as any) as Promise<{document_id: number, count: number, added: boolean}>;
+  }
+
+  /** fix10 (A5): delete an imported icon set (documents, files and
+   * dangling emoji_status references included). Users whose status
+   * icon was cleared come back from the data layer and are refreshed
+   * through saveApiUser here. */
+  public localModeDeleteEmojiIconSet(name: string) {
+    return this.apiManager.invokeApi('localMode.deleteEmojiIconSet' as any, {
+      name
+    } as any).then((result: {users: MTUser[]}) => {
+      for(const user of result?.users || []) {
+        this.saveApiUser(user);
+      }
+      return result;
+    });
   }
 
   /** Phase 3: post a minimal story (one photo) for the self account;

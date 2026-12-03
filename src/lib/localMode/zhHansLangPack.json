@@ -16814,6 +16814,11 @@
   },
   {
    "_": "langPackString",
+   "key": "LocalMode.PackImportZip",
+   "value": "从压缩包导入"
+  },
+  {
+   "_": "langPackString",
    "key": "LocalMode.PackImported",
    "value": "包已导入"
   },
@@ -16826,8 +16831,8 @@
    "_": "langPackString",
    "key": "LocalMode.NeedPackLink",
    "value": "请先粘贴有效的包链接（t.me/addemoji/… 或 t.me/addstickers/…）。"
- },
- {
+  },
+  {
    "_": "langPackString",
    "key": "LocalMode.PostStory",
    "value": "发一条动态（照片）"
@@ -16956,11 +16961,41 @@
    "_": "langPackString",
    "key": "LocalMode.SetOnlineCount",
    "value": "设置在线人数"
- },
- {
+  },
+  {
    "_": "langPackString",
    "key": "LocalMode.OnlineApply",
    "value": "设定人数"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.ChangeMessageTime",
+   "value": "更改准确时间"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.PackImportSingle",
+   "value": "导入单个文件"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.DeletePack",
+   "value": "删除这个包"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.DeletePackDesc",
+   "value": "该包的全部图标将被删除，正在用其中图标作状态图标的人会同时失去该图标。"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.OfficialNotDeletable",
+   "value": "官方图标不可删除"
+  },
+  {
+   "_": "langPackString",
+   "key": "LocalMode.PackDeleted",
+   "value": "已删除该包"
   }
  ]
 }

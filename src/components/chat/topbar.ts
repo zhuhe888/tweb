@@ -996,8 +996,8 @@ export default class ChatTopbar {
   private onSetOnlineCountClick = () => {
     const chatId = this.peerId.toChatId();
     showLocalOnlineCountPopup({
-      managers: this.managers,
       chatId,
+      managers: this.managers,
       // * fix8 (defect 3): the header subtitle is recomputed only
       // * when the peer changes, so a freshly set count showed up
       // * only after the chat was reopened — the override itself

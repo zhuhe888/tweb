@@ -17,6 +17,8 @@
  * message — the UI toasts it verbatim instead of hanging silently.
  */
 
+import {unzipSync} from 'fflate';
+
 export type PackFolderFile = {
   /** bare file name (no directory part) */
   name: string,
@@ -80,4 +82,57 @@ export async function buildPackImportFromFolder(files: PackFolderFile[]): Promis
     kind: manifest?.sticker_type === 'custom_emoji' ? 'emoji' : 'stickers',
     items
   };
+}
+
+/**
+ * fix9: the folder picker's empty-result decision, extracted so the
+ * diag can assert it. The webkitdirectory change handler used to
+ * swallow an empty file list (`if(files.length) onPicked(files)`),
+ * so on machines where the directory dialog hands back zero files
+ * the import died without a trace — no toast, no error, nothing.
+ * An empty pick is now an explicit, user-facing error; the UI calls
+ * this inside its try block so the message lands in the same toast
+ * channel as every other validation failure.
+ */
+export function assertPackFolderPicked(files: unknown[]): void {
+  if(!files.length) {
+    throw new Error('没读到所选文件夹里的文件，请改用「从压缩包导入」试试');
+  }
+}
+
+/**
+ * fix9: zip-pack import — the packtool hands the user a .zip, and the
+ * single-file picker is a proven path on the user's machine while
+ * webkitdirectory is not. Unzips in memory and feeds the entries to
+ * the SAME folder builder (bare names, so a zip that wraps the pack
+ * in one top-level folder works too), so every manifest validation
+ * and the payload shape are shared with the folder path verbatim.
+ * Directory entries and macOS resource-fork junk (__MACOSX, ._
+ * files) are skipped.
+ */
+export async function buildPackImportFromZipBytes(bytes: Uint8Array): Promise<PackImportPayload> {
+  let entries: Record<string, Uint8Array>;
+  try {
+    entries = unzipSync(bytes);
+  } catch(err) {
+    throw new Error('压缩包打不开，请确认选的是 .zip 文件');
+  }
+
+  const files: PackFolderFile[] = [];
+  for(const [entryName, data] of Object.entries(entries)) {
+    if(entryName.endsWith('/')) {
+      continue;
+    }
+    const segments = entryName.split('/');
+    const bareName = segments[segments.length - 1];
+    if(!bareName || segments.includes('__MACOSX') || bareName.startsWith('._')) {
+      continue;
+    }
+    files.push({
+      name: bareName,
+      getBytes: async() => data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer
+    });
+  }
+
+  return buildPackImportFromFolder(files);
 }

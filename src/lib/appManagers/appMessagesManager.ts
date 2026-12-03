@@ -10327,6 +10327,24 @@ export class AppMessagesManager extends AppManager {
     } as any);
   }
 
+  /** fix10 (C3): rewrite a stored message's date from the bubble
+   * context menu. The data layer answers with an Updates carrying
+   * updateEditMessage; feeding it through the updates manager is
+   * what re-renders the open bubble (time + date grouping) through
+   * the native edit path. */
+  public localModeSetMessageDate(peerId: PeerId, mid: number, date: number) {
+    return this.apiManager.invokeApi('localMode.setMessageDate' as any, {
+      peer_id: peerId,
+      message_id: mid,
+      date
+    } as any).then((updates: any) => {
+      if(updates) {
+        this.apiUpdatesManager.processUpdateMessage(updates);
+      }
+      return updates;
+    });
+  }
+
   /** Local mode (phase 3, sender switch): reroute a sendFile call
    * through the inject channel so the media lands as the selected
    * author. Raw files travel as byte descriptors (the same pattern as

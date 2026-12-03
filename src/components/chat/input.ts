@@ -1763,7 +1763,8 @@ export default class ChatInput {
     this.fileInput.type = 'file';
     this.fileInput.multiple = true;
     this.fileInput.style.display = 'none';
-  this.richMessageInput.mountAccessories([this.botCommandsToggle, this.attachMenu].filter(Boolean), [
+
+this.richMessageInput.mountAccessories([this.botCommandsToggle, this.attachMenu].filter(Boolean), [
       this.btnScheduled,
       this.btnToggleReplyMarkup,
       this.btnSuggestPost,

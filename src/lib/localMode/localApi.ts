@@ -803,13 +803,14 @@ function materializeDialog(peerId: number) {
  * open chat list is the caller's job (materializeDialog), because only
  * some entry points want it.
  *
- * Phase 3 upsert: when the phone already belongs to a contact, the new
- * values OVERWRITE the stored ones — name (when a non-empty first name
- * is given), premium (always: the create form passes its toggle state)
- * and avatar (when a new photo was picked; without one the old avatar
- * stays, since "no photo picked" is not "photo removed"). The user id,
- * the dialog and its history are untouched, so editing a contact never
- * forks the conversation.
+ * fix10 (A1): creation is ALWAYS a new record. The phase-3 upsert
+ * semantics (same phone overwrites the old contact; an explicit user
+ * id edits it in place) are revoked by the user: the assistant's Add
+ * button silently rewrote the previously added contact whenever a
+ * chat was open behind the popup (the form was prefilled with that
+ * contact and saved over it) or when a phone number repeated. Editing
+ * an existing contact lives in localMode.updateContact now, reached
+ * from the profile card's pencil — never from the create path.
  */
 async function createLocalContact(options: {
   firstName: string,
@@ -817,94 +818,13 @@ async function createLocalContact(options: {
   phone?: string,
   username?: string,
   premium?: boolean,
-  photoFileId?: number,
-  /** phase 3: edit-in-place target (assistant prefill) — upserts this
-   * exact record even when it has no phone to match on */
-  userId?: number
+  photoFileId?: number
 }): Promise<{user: User.user, created: boolean}> {
   await ensureSelfInDb();
   // * fix7 (D2): usernames are stored bare — a leading @ typed into
-  // * the form is punctuation, not part of the name. An explicitly
-  // * provided-but-empty value CLEARS the stored username (the edit
-  // * form always submits the field); an absent one leaves it alone.
-  const usernameProvided = options.username !== undefined;
-  const username = usernameProvided ? options.username.replace(/^@+/, '').trim() || undefined : undefined;
-
-  if(options.userId !== undefined) {
-    const existing = await resolveUser(options.userId);
-    if(existing) {
-      if(options.firstName) {
-        existing.first_name = options.firstName;
-        existing.last_name = options.lastName || undefined;
-      }
-      if(usernameProvided) {
-        (existing as any).username = username;
-      }
-      if(options.phone) {
-        (existing as any).phone = options.phone;
-      }
-      if(options.premium) {
-        existing.pFlags = {...existing.pFlags, premium: true};
-      } else if(existing.pFlags?.premium) {
-        const pFlags = {...existing.pFlags};
-        delete pFlags.premium;
-        existing.pFlags = pFlags;
-      }
-      if(options.photoFileId !== undefined) {
-        existing.photo = {
-          _: 'userProfilePhoto',
-          pFlags: {},
-          photo_id: options.photoFileId,
-          dc_id: 2
-        };
-      }
-      await LocalDb.put('users', existing);
-      const contactIds = await ensureContactIds();
-      if(!contactIds.has(existing.id)) {
-        contactIds.add(existing.id);
-        persistContactIds();
-      }
-      await ensureDialogRecord(existing.id, nowDate());
-      return {user: existing, created: false};
-    }
-  }
-
-  if(options.phone) {
-    const existing = await findUserByPhone(options.phone);
-    if(existing) {
-      if(options.firstName) {
-        existing.first_name = options.firstName;
-        existing.last_name = options.lastName || undefined;
-      }
-      if(usernameProvided) {
-        (existing as any).username = username;
-      }
-      if(options.premium) {
-        existing.pFlags = {...existing.pFlags, premium: true};
-      } else if(existing.pFlags?.premium) {
-        const pFlags = {...existing.pFlags};
-        delete pFlags.premium;
-        existing.pFlags = pFlags;
-      }
-      if(options.photoFileId !== undefined) {
-        existing.photo = {
-          _: 'userProfilePhoto',
-          pFlags: {},
-          photo_id: options.photoFileId,
-          dc_id: 2
-        };
-      }
-      await LocalDb.put('users', existing);
-
-      const contactIds = await ensureContactIds();
-      if(!contactIds.has(existing.id)) {
-        contactIds.add(existing.id);
-        persistContactIds();
-      }
-      await ensureDialogRecord(existing.id, nowDate());
-      return {user: existing, created: false};
-    }
-  }
+  // * the form is punctuation, not part of the name.
+  const username = options.username !== undefined ?
+    options.username.replace(/^@+/, '').trim() || undefined : undefined;
 
   const id = await nextUserId();
   const user = buildLocalUser({
@@ -1981,17 +1901,65 @@ const handlers: {[method: string]: LocalHandler} = {
       lastName: params?.last_name || undefined,
       phone: params?.phone || undefined,
       // * fix7 (D2): the username field — passed through whenever the
-      // * caller provides the key (an empty string clears it on edit)
+      // * caller provides the key
       username: params?.username !== undefined ? String(params.username) : undefined,
       premium: !!params?.premium,
-      photoFileId,
-      userId: params?.user_id !== undefined ? +params.user_id : undefined
+      photoFileId
     });
 
     if(created) {
       materializeDialog(user.id);
     }
 
+    return user;
+  },
+
+  /** fix10 (A3): edit an EXISTING dataset user in place — the profile
+   * card pencil's save path (and the self-profile phone / username
+   * fields). This is the only in-place editor left; the create path
+   * above never touches an existing record. An explicitly provided
+   * username is stored bare (leading @ stripped) and an empty one
+   * clears the stored username; an absent phone leaves the stored
+   * one alone, an empty phone string clears it. Premium flips only
+   * when the key is provided. */
+  'localMode.updateContact': async(params) => {
+    const userId = params?.user_id !== undefined ? +params.user_id : undefined;
+    const user = await resolveUser(userId);
+    if(userId === undefined || !user) {
+      throw badRequestError('USER_ID_INVALID', 'Local mode: updateContact for an unknown user');
+    }
+
+    if(params?.first_name) {
+      user.first_name = String(params.first_name);
+    }
+    if(params?.last_name !== undefined) {
+      user.last_name = String(params.last_name) || undefined;
+    }
+    if(params?.phone !== undefined) {
+      (user as any).phone = String(params.phone).replace(/[\s-]/g, '') || undefined;
+    }
+    if(params?.username !== undefined) {
+      (user as any).username = String(params.username).replace(/^@+/, '').trim() || undefined;
+    }
+    if(params?.premium !== undefined) {
+      if(params.premium) {
+        user.pFlags = {...user.pFlags, premium: true};
+      } else if(user.pFlags?.premium) {
+        const pFlags = {...user.pFlags};
+        delete pFlags.premium;
+        user.pFlags = pFlags;
+      }
+    }
+    await LocalDb.put('users', user);
+
+    // * the pencil is also the save path for a not-yet-contact user
+    // * (the tab's Add shape) — membership + dialog come with the edit
+    const contactIds = await ensureContactIds();
+    if(!contactIds.has(userId)) {
+      contactIds.add(userId);
+      persistContactIds();
+    }
+    await ensureDialogRecord(userId, nowDate());
     return user;
   },
 
@@ -2168,7 +2136,9 @@ type LocalDocumentReg = {
   height?: number,
   /** emoji char for stickers / custom emoji */
   alt?: string,
-  kind: 'file' | 'sticker' | 'emoji' | 'audio' | 'video',
+  /** 'stickers' (plural) is the SET kind, carried by every document of
+   * a sticker set (built-in seed packs and imported packs alike) */
+  kind: 'file' | 'sticker' | 'stickers' | 'emoji' | 'audio' | 'video',
   fileName?: string,
   duration?: number,
   voice?: boolean,
@@ -2195,12 +2165,43 @@ async function getDocumentReg(docId: number): Promise<LocalDocumentReg | undefin
   return entries[String(docId)];
 }
 
+/** fix10 (A5): content hash for pack-merge dedupe. putLocalFile is
+ * NOT content-addressed (every call mints a fresh file id), so
+ * "is this exact file already in the set" can only be answered by
+ * hashing bytes — the incoming item's bytes directly, and the stored
+ * file bodies of the set's existing documents. SHA-256 via
+ * crypto.subtle, available in the worker and in the diag harness. */
+async function hashBytesHex(bytes: ArrayBuffer | Uint8Array): Promise<string> {
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const digest = await crypto.subtle.digest('SHA-256', view.slice().buffer as ArrayBuffer);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function hashLocalFileHex(fileId: number): Promise<string | undefined> {
+  const record = await LocalDb.get<any>('files', fileId);
+  if(!record?.bytes) {
+    return undefined;
+  }
+  return hashBytesHex(record.bytes);
+}
+
+/** fix10 (A5): the single-file imports set — a plain registry set
+ * like any imported pack (so listing / deletion share one path),
+ * filled one file at a time by localMode.importSingleIcon. */
+const LOCAL_SINGLE_FILES_SET = 'LocalSingleFiles';
+
 function buildDocumentObject(docId: number, reg: LocalDocumentReg): any {
   const attributes: any[] = [];
   if(reg.width && reg.height) {
     attributes.push({_: 'documentAttributeImageSize', w: reg.width, h: reg.height});
   }
-  if(reg.kind === 'sticker' || reg.kind === 'emoji') {
+  // * fix10 (C3): set documents carry the set kind 'stickers' (plural)
+  // * and must still become real stickers — through fix9 they got NO
+  // * sticker attribute at all, so a "sticker" sent from an imported
+  // * pack (or from the built-in Hot Cherry / starter sets) was stored
+  // * as a bare document and rendered as an "Unknown.file" bubble
+  // * instead of a sticker bubble
+  if(reg.kind === 'sticker' || reg.kind === 'stickers' || reg.kind === 'emoji') {
     attributes.push({
       _: 'documentAttributeSticker',
       pFlags: {},
@@ -3044,11 +3045,11 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
           return buildUpdatesForSent(peerId, [existing.message]);
         }
         // * fix8 (defect 1): the dedup answer takes the same
-    // * Updates-container shape as a fresh send (below) — the
-    // * fix7 short answer was discarded by the manager's update
-    // * dispatcher, so a retried photo's pending bubble never
-    // * retired either.
-    return buildUpdatesForSent(peerId, [existing.message], [params?.random_id]);
+        // * Updates-container shape as a fresh send (below) — the
+        // * fix7 short answer is discarded by the manager's update
+        // * dispatcher, so a retried photo's pending bubble never
+        // * retired either.
+        return buildUpdatesForSent(peerId, [existing.message], [params?.random_id]);
       }
     }
 
@@ -3077,25 +3078,24 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
       return buildUpdatesForSent(peerId, [message], isChannelPeer ? undefined : [params?.random_id]);
     }
 
-    // * fix7 (D7): answer like messages.sendMessage — an
     // * fix8 (defect 1): answer with the Updates container, like
-  // * the switched/channel branches above. fix7's
-  // * updateShortSentMessage experiment was wrong for sendMedia:
-  // * apiUpdatesManager.processUpdateMessage has NO
-  // * updateShortSentMessage case (only the composer's own text
-  // * path synthesizes that shape for itself), so the answer fell
-  // * into the default branch and was discarded — the pending
-  // * bubble never retired, stayed "sending" for the whole
-  // * session, its context menu stayed empty, and because the
-  // * discarded answer still carried a pts the manager never
-  // * applied, every later message in the chat hit a pts hole
-  // * and parked behind it (twtest13: a photo wedged the whole
-  // * chat until reload). The container's updateMessageID (first)
-  // * + updateNewMessage pair is what sendFile's invokeSend feeds
-  // * processUpdateMessage on the real client too, and its pts
-  // * comes from nextPts() inside buildUpdatesForSent, keeping
-  // * the local counter and the manager in lockstep.
-  return buildUpdatesForSent(peerId, [message], [params?.random_id]);
+    // * the switched/channel branches above. fix7's
+    // * updateShortSentMessage experiment was wrong for sendMedia:
+    // * apiUpdatesManager.processUpdateMessage has NO
+    // * updateShortSentMessage case (only the composer's own text
+    // * path synthesizes that shape for itself), so the answer fell
+    // * into the default branch and was discarded — the pending
+    // * bubble never retired, stayed "sending" for the whole
+    // * session, its context menu stayed empty, and because the
+    // * discarded answer still carried a pts the manager never
+    // * applied, every later message in the chat hit a pts hole
+    // * and parked behind it (twtest13: a photo wedged the whole
+    // * chat until reload). The container's updateMessageID (first)
+    // * + updateNewMessage pair is what sendFile's invokeSend feeds
+    // * processUpdateMessage on the real client too, and its pts
+    // * comes from nextPts() inside buildUpdatesForSent, keeping
+    // * the local counter and the manager in lockstep.
+    return buildUpdatesForSent(peerId, [message], [params?.random_id]);
   },
 
   'messages.sendMultiMedia': async(params) => {
@@ -3879,15 +3879,40 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
     return {token: record?.botToken || ''};
   },
 
-  /** One import channel for both pack kinds (assistant parse entry):
-   * addstickers -> kind 'stickers' (panel), addemoji -> kind 'emoji'
-   * (status icons + custom emoji). Files land in the local file store,
-   * so imported packs persist across restarts like the built-ins. */
+  /** One import channel for both pack kinds (assistant import
+   * entries): addstickers -> kind 'stickers' (panel), addemoji ->
+   * kind 'emoji' (status icons + custom emoji). Files land in the
+   * local file store, so imported packs persist across restarts like
+   * the built-ins.
+   * fix10 (A5): MERGE semantics — re-importing a set that already
+   * exists only adds the icons the set does not have yet (content
+   * hash compared against the set's stored files), never duplicates
+   * a menu or an icon; the returned count is the merged total. */
   'localMode.importPack': async(params) => {
     const kind = params?.kind === 'emoji' ? 'emoji' : 'stickers';
-    const docIds: number[] = [];
+    const name = String(params?.name || '');
+    const sets = await readRegistry<LocalStickerSetReg>('stickerSets');
+    const existing = sets[name];
+    const docIds: number[] = existing ? [...existing.docIds] : [];
+
+    // * the dedupe set is a PRE-IMPORT snapshot of the set's stored
+    // * hashes: a re-import skips what is already there, while two
+    // * items inside one fresh pack may legitimately share bytes
+    // * (the same image under two emoji) and both land
+    const seen = new Set<string>();
+    for(const docId of docIds) {
+      const hash = await hashLocalFileHex(docId);
+      if(hash) {
+        seen.add(hash);
+      }
+    }
+
     for(const item of params?.items || []) {
       const bytes: Uint8Array = item.bytes instanceof Uint8Array ? item.bytes : new Uint8Array(item.bytes || []);
+      const hash = await hashBytesHex(bytes);
+      if(seen.has(hash)) {
+        continue;
+      }
       const mime = item.mime || 'image/webp';
       const fileId = await putLocalFile(bytes, mime);
       await registerDocument({
@@ -3899,13 +3924,20 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
         alt: item.alt,
         kind,
         animated: mime === 'application/x-tgsticker',
-        setName: params?.name
+        setName: name
       });
       docIds.push(fileId);
     }
-    const title = params?.title || params?.name || '';
+
+    const title = existing?.title || params?.title || name;
     await updateRegistry<LocalStickerSetReg>('stickerSets', (entries) => {
-      entries[String(params?.name)] = {title, kind, docIds};
+      entries[name] = {
+        title,
+        kind: existing?.kind || kind,
+        docIds,
+        ...(existing?.official ? {official: true} : {})
+      };
+    });
     });
     return {count: docIds.length, title};
   },
@@ -3916,6 +3948,158 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
     return Object.entries(documents)
       .filter(([, reg]) => reg.kind === 'emoji')
       .map(([id, reg]) => ({document_id: +id, alt: reg.alt || ''}));
+  },
+
+  /** fix10 (A5): the assistant's icon section is grouped by set —
+   * one group for every official built-in set together (the menu the
+   * UI labels 「官方图标」), then one group per imported pack (menu
+   * name = the pack's title), with the single-file set among them.
+   * kind 'stickers' groups are listed too: their icons can be set as
+   * status icons exactly like emoji ones (the renderer draws them
+   * through the same document pipeline). */
+  'localMode.listEmojiIconSets': async() => {
+    await ensureBuiltInSets();
+    const sets = await readRegistry<LocalStickerSetReg>('stickerSets');
+    const documents = await readRegistry<LocalDocumentReg>('documents');
+    const iconOf = (docId: number) => {
+      const reg = documents[String(docId)];
+      return reg ? {document_id: docId, alt: reg.alt || '', file_name: reg.fileName} : undefined;
+    };
+
+    const officialIcons: any[] = [];
+    const groups: any[] = [];
+    for(const [name, reg] of Object.entries(sets)) {
+      const icons = reg.docIds.map(iconOf).filter(Boolean);
+      if(reg.official) {
+        officialIcons.push(...icons);
+      } else {
+        groups.push({name, title: reg.title || name, kind: reg.kind, builtin: false, icons});
+      }
+    }
+    if(officialIcons.length) {
+      groups.unshift({name: 'official', title: '官方图标', kind: 'emoji', builtin: true, icons: officialIcons});
+    }
+    return groups;
+  },
+
+  /** fix10 (A5): import ONE file (.tgs/.webp/.png/.mp4) as a
+   * status icon with no pack around it. It joins the 「单个文件」 set;
+   * importing the same bytes again is a no-op (content-hash dedupe
+   * inside the set), exactly like a pack re-import. */
+  'localMode.importSingleIcon': async(params) => {
+    const bytes: Uint8Array = params.bytes instanceof Uint8Array ? params.bytes : new Uint8Array(params?.bytes || []);
+    const mime = params?.mime || 'image/webp';
+    const sets = await readRegistry<LocalStickerSetReg>('stickerSets');
+    const existing = sets[LOCAL_SINGLE_FILES_SET];
+    const docIds: number[] = existing ? [...existing.docIds] : [];
+
+    const hash = await hashBytesHex(bytes);
+    for(const docId of docIds) {
+      if(await hashLocalFileHex(docId) === hash) {
+        return {document_id: docId, count: docIds.length, added: false};
+      }
+    }
+
+    const fileId = await putLocalFile(bytes, mime);
+    await registerDocument({
+      fileId,
+      mime,
+      size: bytes.length,
+      width: params?.width,
+      height: params?.height,
+      alt: params?.alt,
+      kind: 'emoji',
+      fileName: params?.file_name,
+      animated: mime === 'application/x-tgsticker',
+      setName: LOCAL_SINGLE_FILES_SET
+    });
+    docIds.push(fileId);
+    await updateRegistry<LocalStickerSetReg>('stickerSets', (entries) => {
+      entries[LOCAL_SINGLE_FILES_SET] = {title: '单个文件', kind: 'emoji', docIds};
+    });
+    return {document_id: fileId, count: docIds.length, added: true};
+  },
+
+  /** fix10 (A5): delete one imported set (right-click on its menu in
+   * the assistant): the set entry, its document registrations and
+   * the stored file bodies all go, and any user whose status icon
+   * pointed at a removed document loses the emoji_status with it.
+   * Official sets are refused here — the UI hides the entry for
+   * them, and this guard is the backstop. Returns the users whose
+   * emoji_status was cleared, for the caller's render refresh. */
+  'localMode.deleteEmojiIconSet': async(params) => {
+    const name = String(params?.name || '');
+    const sets = await readRegistry<LocalStickerSetReg>('stickerSets');
+    const reg = sets[name];
+    if(!reg) {
+      throw badRequestError('STICKERSET_INVALID', 'Local mode: deleteEmojiIconSet for an unknown set');
+    }
+    if(reg.official) {
+      throw badRequestError('LOCAL_MODE_OFFICIAL_SET', 'Local mode: the official sets cannot be deleted');
+    }
+
+    const removed = new Set(reg.docIds);
+    for(const docId of reg.docIds) {
+      await LocalDb.delete('files', docId);
+    }
+    await updateRegistry<LocalDocumentReg>('documents', (entries) => {
+      for(const docId of reg.docIds) {
+        delete entries[String(docId)];
+      }
+    });
+    await updateRegistry<LocalStickerSetReg>('stickerSets', (entries) => {
+      delete entries[name];
+    });
+
+    const updatedUsers: User.user[] = [];
+    for(const user of await LocalDb.getAllUser('users')) {
+      if((user as any).emoji_status && removed.has(+(user as any).emoji_status.document_id)) {
+        delete (user as any).emoji_status;
+        await LocalDb.put('users', user);
+        updatedUsers.push(user);
+      }
+    }
+    return {users: updatedUsers};
+  },
+
+  /** fix10 (C3): rewrite one stored message's date (the bubble menu's
+   * 「更改准确时间」). The record is written directly — saveLocalMessage
+   * would also move the dialog's top-message pointer, which an edit
+   * of an older message must not do; the dialog's own date follows
+   * only when the edited message IS its top message. The answer is a
+   * plain Updates carrying updateEditMessage, so the open chat
+   * re-renders the bubble (and its date grouping) through the same
+   * path as a native edit. The message id never changes. */
+  'localMode.setMessageDate': async(params) => {
+    const peerId = params?.peer_id !== undefined ? +params.peer_id : undefined;
+    const messageId = params?.message_id !== undefined ? +params.message_id : undefined;
+    const date = params?.date !== undefined ? +params.date : undefined;
+    if(peerId === undefined || messageId === undefined || date === undefined) {
+      throw badRequestError('LOCAL_MODE_BAD_PARAMS', 'Local mode: setMessageDate needs peer_id, message_id and date');
+    }
+
+    const record = await LocalDb.get<any>('messages', LocalDb.messageKey(peerId, messageId));
+    if(!record?.message) {
+      throw badRequestError('MESSAGE_ID_INVALID', 'Local mode: setMessageDate for an unknown message');
+    }
+
+    record.message = {...record.message, date};
+    await LocalDb.put('messages', record);
+
+    const dialog = await LocalDb.get<any>('dialogs', peerId);
+    if(dialog && dialog.topMessageId === messageId) {
+      dialog.date = date;
+      await LocalDb.put('dialogs', dialog);
+    }
+
+    return {
+      _: 'updates',
+      updates: [{_: 'updateEditMessage', message: record.message}],
+      users: [],
+      chats: [],
+      date: nowDate(),
+      seq: 0
+    };
   },
 
   'localMode.getSenderSwitch': async(params) => {

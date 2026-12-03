@@ -594,6 +594,7 @@ const lang = {
   'LocalMode.PackLink': 'Pack link (addstickers / addemoji)',
   'LocalMode.PackImport': 'Import Pack',
   'LocalMode.PackImportFolder': 'Import from Folder',
+  'LocalMode.PackImportZip': 'Import from Zip',
   'LocalMode.PackImported': 'Pack imported',
   'LocalMode.NeedBotToken': 'Set a Bot token first, then paste the pack link.',
   'LocalMode.NeedPackLink': 'Paste a valid pack link first (t.me/addemoji/… or t.me/addstickers/…).',
@@ -628,6 +629,14 @@ const lang = {
   // * Local mode fix8: the online-count popup's confirm button (it
   // * borrowed the time picker's "Set Time" label through fix7)
   'LocalMode.OnlineApply': 'Set Count',
+  // * Local mode fix10: per-message exact time (C3), single-file icon
+  // * import and pack deletion (A5)
+  'LocalMode.ChangeMessageTime': 'Change Exact Time',
+  'LocalMode.PackImportSingle': 'Import a Single File',
+  'LocalMode.DeletePack': 'Delete This Pack',
+  'LocalMode.DeletePackDesc': 'All icons in this pack will be removed. Anyone using one of them as a status icon will lose it.',
+  'LocalMode.OfficialNotDeletable': 'The official icons cannot be deleted',
+  'LocalMode.PackDeleted': 'Pack deleted',
   'StickersTab.SearchPlaceholder': 'Search Stickers',
   'ForwardedFrom': 'Forwarded from %s',
   'ForwardedStoryFrom1': 'Story From %s',

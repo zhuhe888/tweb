@@ -974,7 +974,7 @@ export default function showLocalAssistantPopup(): void {
         </Show>
 
         <div class="local-mode-section-title">{i18n('LocalMode.StatusIcon')}</div>
-        <button ref={packImportFolderBtn} class="btn-primary btn-transparent local-mode-action">{i18n('LocalMode.PackImportFolder')}
+        <button ref={packImportFolderBtn} class="btn-primary btn-transparent local-mode-action">{i18n('LocalMode.PackImportFolder')}</button>
         <button ref={packImportZipBtn} class="btn-primary btn-transparent local-mode-action">{i18n('LocalMode.PackImportZip')}</button>
         <button ref={packImportSingleBtn} class="btn-primary btn-transparent local-mode-action">{i18n('LocalMode.PackImportSingle')}</button>
         <div class="local-mode-icon-target-row">

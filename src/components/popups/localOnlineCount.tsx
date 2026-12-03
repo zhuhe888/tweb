@@ -60,7 +60,7 @@ export default function showLocalOnlineCountPopup(options: {
             onInput={(e) => setValue(e.currentTarget.value)}
           />
           <button class="btn-primary btn-color-primary local-mode-action" onClick={apply}>
-            {i18n('LocalMode.TimeApply')}
+            {i18n('LocalMode.OnlineApply')}
           </button>
         </div>
       </>

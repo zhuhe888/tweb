@@ -994,9 +994,23 @@ export default class ChatTopbar {
   };
 
   private onSetOnlineCountClick = () => {
+    const chatId = this.peerId.toChatId();
     showLocalOnlineCountPopup({
-      chatId: this.peerId.toChatId(),
-      managers: this.managers
+      managers: this.managers,
+      chatId,
+      // * fix8 (defect 3): the header subtitle is recomputed only
+      // * when the peer changes, so a freshly set count showed up
+      // * only after the chat was reopened — the override itself
+      // * was already stored and read back correctly (twtest13:
+      // * reopening showed 42). Re-run the status prepare on apply
+      // * so the header follows immediately. It must be the
+      // * needClear form: prepare(false) drops a result that is not
+      // * already cached, and the override read never is.
+      onApply: () => {
+        if(this.peerId.toChatId() === chatId) {
+          this.status?.prepare(true).then((callback) => callback?.());
+        }
+      }
     });
   };
 

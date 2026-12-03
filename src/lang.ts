@@ -596,6 +596,7 @@ const lang = {
   'LocalMode.PackImportFolder': 'Import from Folder',
   'LocalMode.PackImported': 'Pack imported',
   'LocalMode.NeedBotToken': 'Set a Bot token first, then paste the pack link.',
+  'LocalMode.NeedPackLink': 'Paste a valid pack link first (t.me/addemoji/… or t.me/addstickers/…).',
   'LocalMode.PostStory': 'Post a Story (photo)',
   'LocalMode.StoryPosted': 'Story posted',
   'LocalMode.CallSettings': 'Call Settings',
@@ -624,6 +625,9 @@ const lang = {
   'LocalMode.PresenceLongAgo': 'A long time ago',
   'LocalMode.OnlineCount': 'Online Count',
   'LocalMode.SetOnlineCount': 'Set Online Count',
+  // * Local mode fix8: the online-count popup's confirm button (it
+  // * borrowed the time picker's "Set Time" label through fix7)
+  'LocalMode.OnlineApply': 'Set Count',
   'StickersTab.SearchPlaceholder': 'Search Stickers',
   'ForwardedFrom': 'Forwarded from %s',
   'ForwardedStoryFrom1': 'Story From %s',

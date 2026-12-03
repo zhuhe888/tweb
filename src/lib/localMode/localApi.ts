@@ -586,6 +586,59 @@ async function ensureDialogRecord(peerId: number, date: number): Promise<LocalDi
   return record;
 }
 
+/** Server-side mention detection (atfix): on the real service a plain
+ * @username in the text comes back with a messageEntityMention — the
+ * composer inserts a picked member's @username as plain text (the fix7
+ * spec) and no client code attaches an entity. localApi plays the
+ * server: before a message is stored, every @token that resolves to a
+ * dataset user's username gains the entity, skipping spans an existing
+ * entity already covers. Offsets are UTF-16 code units, as in TL. */
+async function addDetectedMentions(message: any): Promise<void> {
+  const text: string = message?.message || '';
+  if(!text.includes('@')) {
+    return;
+  }
+
+  const users = await LocalDb.getAll<User.user>('users');
+  const byUsername = new Set<string>();
+  for(const user of users) {
+    if(user.username) {
+      byUsername.add(user.username.toLowerCase());
+    }
+  }
+  if(!byUsername.size) {
+    return;
+  }
+
+  const entities: any[] = message.entities ? [...message.entities] : [];
+  const covered = (offset: number, length: number) =>
+    entities.some((entity) => offset < entity.offset + entity.length && entity.offset < offset + length);
+
+  const pattern = /(^|[^\w@])@([A-Za-z0-9_]+)/g;
+  let match: RegExpExecArray | null;
+  let added = false;
+  while((match = pattern.exec(text)) !== null) {
+    const username = match[2];
+    if(!byUsername.has(username.toLowerCase())) {
+      continue;
+    }
+
+    const offset = match.index + match[1].length;
+    const length = username.length + 1;
+    if(covered(offset, length)) {
+      continue;
+    }
+
+    entities.push({_: 'messageEntityMention', offset, length});
+    added = true;
+  }
+
+  if(added) {
+    entities.sort((a, b) => a.offset - b.offset || b.length - a.length);
+    message.entities = entities;
+  }
+}
+
 /** Persist a message and advance its dialog record in the same step — the
  * two must never drift apart (that drift was the Android build's bug). */
 async function saveLocalMessage(
@@ -594,6 +647,7 @@ async function saveLocalMessage(
   options?: {randomId?: string, countUnread?: boolean}
 ): Promise<void> {
   const prev = await ensureDialogRecord(peerId, message.date);
+  await addDetectedMentions(message);
 
   const record: LocalMessageRecord = {
     key: LocalDb.messageKey(peerId, message.id),
@@ -632,6 +686,33 @@ async function saveLocalMessage(
   await LocalDb.put('dialogs', dialog);
 }
 
+/** The client sends API-input entities (appMessagesManager.getInputEntities
+ * rewrites messageEntityMentionName into inputMessageEntityMentionName
+ * with an InputUser object); the real server answers with output
+ * entities. localApi is the server here, so stored messages must carry
+ * the output form: wrapRichText has no case for the input constructor
+ * and renders such a mention as plain text — the name loses its mention
+ * styling in every bubble, live and from history alike (atfix). */
+function toOutputEntities(entities: any[] | undefined): any[] | undefined {
+  if(!entities?.length) {
+    return entities;
+  }
+
+  return entities.map((entity) => {
+    if(entity?._ === 'inputMessageEntityMentionName') {
+      const userId = entity.user_id?.user_id ?? entity.user_id;
+      return {
+        _: 'messageEntityMentionName',
+        offset: entity.offset,
+        length: entity.length,
+        user_id: userId
+      };
+    }
+
+    return entity;
+  });
+}
+
 /** Build a TL Message.message for the dataset. `peer` is the output Peer of
  * the conversation; `fromId` the author's user id. */
 function buildTextMessage(options: {
@@ -660,7 +741,7 @@ function buildTextMessage(options: {
   };
 
   if(options.entities?.length) {
-    message.entities = options.entities;
+    message.entities = toOutputEntities(options.entities);
   }
 
   if(options.replyTo) {
@@ -1525,7 +1606,8 @@ const handlers: {[method: string]: LocalHandler} = {
       date: message.date,
       pts: await nextPts(),
       pts_count: 1,
-      entities: params?.entities
+      // * the stored (output-form) entities, not the raw input ones
+      entities: message.entities
     };
   },
 

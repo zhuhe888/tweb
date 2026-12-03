@@ -16824,6 +16824,11 @@
   },
   {
    "_": "langPackString",
+   "key": "LocalMode.NeedPackLink",
+   "value": "请先粘贴有效的包链接（t.me/addemoji/… 或 t.me/addstickers/…）。"
+ },
+ {
+   "_": "langPackString",
    "key": "LocalMode.PostStory",
    "value": "发一条动态（照片）"
   },
@@ -16951,6 +16956,11 @@
    "_": "langPackString",
    "key": "LocalMode.SetOnlineCount",
    "value": "设置在线人数"
+ },
+ {
+   "_": "langPackString",
+   "key": "LocalMode.OnlineApply",
+   "value": "设定人数"
   }
  ]
 }

@@ -1189,7 +1189,14 @@ export default class ChatInput {
   // * the reply row and the sender-switch plate without overlapping
   // * them (each is its own row in the same wrapper).
   private constructLocalTimeControls() {
-    this.btnLocalTime = this.createButtonIcon('schedule btn-local-time float', {noRipple: true, ariaLabel: 'LocalMode.MessageTime'});
+    // * fix8 (defect 4): a `.float` button inside .chat-input is
+    // * display:none until it also carries `show` (the stylesheet's
+    // * `.float.show:not(.hide)` rule is the only way back) — the
+    // * button was created without it and nothing ever added it, so
+    // * it sat in the DOM invisible and unclickable. It starts with
+    // * `show` (like btnPreloader) and updateSendBtn toggles it with
+    // * the same input-empty condition as the other float buttons.
+    this.btnLocalTime = this.createButtonIcon('schedule btn-local-time float show', {noRipple: true, ariaLabel: 'LocalMode.MessageTime'});
 
     const openPicker = () => {
       showLocalTimePickerPopup({
@@ -3541,7 +3548,19 @@ export default class ChatInput {
         }
       }
 
-      haveSomethingInControl ||= this.chat.isBotforum && this.chat.canManageBotforumTopics;
+              // * local mode (fix8, defect 5): the message-time strip is
+        // * per-peer state, but it was only refreshed when the
+        // * composer was constructed and when the picker applied —
+        // * switching chats kept the previous chat's strip (text and
+        // * visibility) on screen for a chat that had no override,
+        // * and a chat WITH an override showed no strip on open
+        // * (twtest13). Re-read it for the peer being opened, like
+        // * every other per-peer control above.
+        if(this.localTimeStrip) {
+          this.refreshLocalTimeStrip();
+        }
+
+  haveSomethingInControl ||= this.chat.isBotforum && this.chat.canManageBotforumTopics;
 
       this.botStartBtn.classList.toggle('hide', haveSomethingInControl);
 
@@ -5244,7 +5263,14 @@ export default class ChatInput {
       this.btnScheduled.classList.toggle('show', isInputEmpty && this.chat.type !== ChatType.Scheduled && !this.isWelcomeComposer);
     }
 
-    this.updateReplyMarkupToggle(isInputEmpty);
+        // * local mode (fix8, defect 4): the message-time button is a
+    // *.float button — it only renders while it carries `show`,
+    // * toggled here with the same condition as the gift button
+    if(this.btnLocalTime) {
+      this.btnLocalTime.classList.toggle('show', isInputEmpty && !this.isWelcomeComposer);
+    }
+
+  this.updateReplyMarkupToggle(isInputEmpty);
 
     if(this.btnSendGift) {
       this.btnSendGift.classList.toggle('show', isInputEmpty && !this.isWelcomeComposer);

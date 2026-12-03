@@ -950,12 +950,25 @@ async function dispatchInjectedMessage(peerId: number, message: any, countUnread
   }
 
   const pts = await nextPts();
-  localHooks?.processLocalUpdate({
+  const update: any = {
     _: 'updateNewMessage',
     message,
     pts,
     pts_count: 1
-  } as Update.updateNewMessage);
+  };
+  // * fix8 (defect 6a): the message is already saved and the
+  // * conversation was reloaded above, so by the time the manager
+  // * processes this update the mid can already sit in the history
+  // * slice — an empty chat's slice reports it as existing — and
+  // * onUpdateNewMessage early-returns on an existing mid without
+  // * emitting the append event: the open chat never renders the
+  // * message live (twtest13). ignoreExisting is the same flag the
+  // * manager's own after-reload replay sets for exactly this
+  // * situation; with it the handler runs its side effects (dialog
+  // * top message, unread count, history_multiappend) and skips
+  // * only the duplicate insertion.
+  update.ignoreExisting = true;
+  localHooks?.processLocalUpdate(update as Update.updateNewMessage);
 
   return message;
 }
@@ -2985,6 +2998,22 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
   },
 
   // * --- sending media (item 1) ---
+  // * fix8 (defect 2): the album path (sendGrouped) converts every
+  // * uploaded item through messages.uploadMedia before it can build
+  // * the sendMultiMedia batch — without a handler here the local
+  // * dispatcher threw notImplementedError, the batch aborted as a
+  // * whole and the album vanished without a bubble or a stored
+  // * message (twtest13). The conversion is exactly what
+  // * mediaFromInputMedia already does for sendMedia: an uploaded
+  // * photo/document becomes its stored MessageMedia, and an
+  // * already-stored inputMediaPhoto resolves back to the same
+  // * photo, so the returned media's id lines up with the
+  // * inputMediaPhoto the manager builds from it.
+  'messages.uploadMedia': async(params) => {
+    await ensureSelfInDb();
+    return mediaFromInputMedia(params?.media);
+  },
+
   'messages.sendMedia': async(params) => {
     await ensureSelfInDb();
     const peerId = inputPeerToPeerId(params?.peer);
@@ -2997,9 +3026,9 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
     const switched = await getSenderSwitch(peerId);
     const randomId = params?.random_id !== undefined ? String(params.random_id) : undefined;
     // * channels keep the Updates-container answer with the channel's
-    // * own pts sequence (fix5) — the short answer below is only the
-    // * user/basic-group shape the manager reconciles pending bubbles
-    // * from
+    // * own pts sequence (fix5). Since fix8 (defect 1) EVERY branch
+    // * answers with that container — see the note at the bottom of
+    // * this handler for why the short answer had to go.
     const chatRecord = peerId < 0 ? await resolveChat(-peerId) : undefined;
     const isChannelPeer = chatRecord?._ === 'channel';
 
@@ -3014,16 +3043,12 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
         if(isChannelPeer) {
           return buildUpdatesForSent(peerId, [existing.message]);
         }
-        return {
-          _: 'updateShortSentMessage',
-          pFlags: {out: true},
-          id: existing.id,
-          date: existing.message.date,
-          media: existing.message.media,
-          pts: await currentPts(),
-          pts_count: 1,
-          entities: existing.message.entities
-        };
+        // * fix8 (defect 1): the dedup answer takes the same
+    // * Updates-container shape as a fresh send (below) — the
+    // * fix7 short answer was discarded by the manager's update
+    // * dispatcher, so a retried photo's pending bubble never
+    // * retired either.
+    return buildUpdatesForSent(peerId, [existing.message], [params?.random_id]);
       }
     }
 
@@ -3053,22 +3078,24 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
     }
 
     // * fix7 (D7): answer like messages.sendMessage — an
-    // * updateShortSentMessage carrying the built media. The manager
-    // * reconciles its pending bubble in place from this shape
-    // * (updateMessageID + updateNewMessage through processLocalUpdate).
-    // * The old Updates-container answer skipped that branch entirely:
-    // * the real message rendered as a SECOND bubble and the pending
-    // * one stayed "sending" forever (one photo, two bubbles).
-    return {
-      _: 'updateShortSentMessage',
-      pFlags: {out: true},
-      id: message.id,
-      date: message.date,
-      media: message.media,
-      pts: await nextPts(),
-      pts_count: 1,
-      entities: params?.entities
-    };
+    // * fix8 (defect 1): answer with the Updates container, like
+  // * the switched/channel branches above. fix7's
+  // * updateShortSentMessage experiment was wrong for sendMedia:
+  // * apiUpdatesManager.processUpdateMessage has NO
+  // * updateShortSentMessage case (only the composer's own text
+  // * path synthesizes that shape for itself), so the answer fell
+  // * into the default branch and was discarded — the pending
+  // * bubble never retired, stayed "sending" for the whole
+  // * session, its context menu stayed empty, and because the
+  // * discarded answer still carried a pts the manager never
+  // * applied, every later message in the chat hit a pts hole
+  // * and parked behind it (twtest13: a photo wedged the whole
+  // * chat until reload). The container's updateMessageID (first)
+  // * + updateNewMessage pair is what sendFile's invokeSend feeds
+  // * processUpdateMessage on the real client too, and its pts
+  // * comes from nextPts() inside buildUpdatesForSent, keeping
+  // * the local counter and the manager in lockstep.
+  return buildUpdatesForSent(peerId, [message], [params?.random_id]);
   },
 
   'messages.sendMultiMedia': async(params) => {
@@ -3085,7 +3112,15 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
     // * fix7 (D1): one override date for the whole album
     const albumDate = await sendDateFor(peerId);
     let groupedId: string | undefined;
-    for(const item of params?.media || []) {
+    // * fix8 (defect 2): the items live in `multi_media` — that is
+    // * the field sendGrouped actually sends (and the only one the
+    // * real API defines). This handler read `media` instead, so
+    // * every real album iterated an empty list, stored nothing and
+    // * answered an empty container: the album vanished without a
+    // * trace (twtest13). The handler-level diag shared the wrong
+    // * field name, which is why it never caught this — it now
+    // * calls with `multi_media`, like the manager does.
+    for(const item of params?.multi_media || []) {
       const media = await mediaFromInputMedia(item.media);
       const id = await nextMessageId();
       if(groupedId === undefined) {

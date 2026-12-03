@@ -532,6 +532,8 @@ export default function showLocalAssistantPopup(): void {
     const [iconTarget, setIconTarget] = createSignal<'self' | 'peer'>('self');
     const [currentIcon, setCurrentIcon] = createSignal<number | undefined>(undefined);
     let packImportFolderBtn!: HTMLButtonElement;
+    let packImportZipBtn!: HTMLButtonElement;
+    let packImportSingleBtn!: HTMLButtonElement;
 
     const refreshIcons = async() => {
       const list = await managers.appUsersManager.localModeListEmojiIconSets().catch(() => []);

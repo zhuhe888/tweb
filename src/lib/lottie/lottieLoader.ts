@@ -132,6 +132,26 @@ export class LottieLoader {
     }
   }
 
+  // * Local mode (fix12): resume the paused emoji-status players.
+  // * A shared synced status player keeps the ONE animation-
+  // * intersector registration of the container that created it;
+  // * when titles re-render (any peer's status changed) that
+  // * registration can go stale, and the player then stays paused
+  // * while on screen with nothing ever re-checking it — the name
+  // * tags in the open chat freeze on one frame. The status
+  // * wrapper's post-wrap sweep (wrappers/emojiStatus) calls this
+  // * to start them again; it is scoped to players living in an
+  // * .emoji-status container, so no other animation is touched.
+  public playPausedStatusPlayers() {
+    for(const reqId in this.players) {
+      const player = this.players[reqId];
+      if(player.paused && player.el?.some((el) => el?.classList?.contains('emoji-status') || el?.closest?.('.emoji-status'))) {
+        player.play();
+        player.nudgePresent();
+      }
+    }
+  }
+
   // a transferred placeholder canvas loses its displayed frame on a DOM move
   // (detach+reattach) - re-present every offscreen player inside the moved root
   public nudgePresentWithin(root: HTMLElement) {

@@ -47,6 +47,8 @@
 import PopupElement, {createPopup, PopupContext} from '@components/popups/indexTsx';
 import confirmationPopup from '@components/confirmationPopup';
 import {createSignal, For, onCleanup, onMount, Show, untrack, useContext} from 'solid-js';
+import {makeMediaSize} from '@helpers/mediaSize';
+import wrapCustomEmoji from '@components/wrappers/customEmoji';
 import InputField from '@components/inputField';
 import {avatarNew} from '@components/avatarNew';
 import CheckboxFieldTsx from '@components/checkboxFieldTsx';
@@ -542,6 +544,26 @@ export default function showLocalAssistantPopup(): void {
       icons: {document_id: number, alt: string, file_name?: string}[]
     };
     const [iconSets, setIconSets] = createSignal<IconSetGroup[]>([]);
+        // * fix12 (item E): an imported set's cells render the document
+    // * itself through the custom-emoji media pipeline (a webm plays,
+    // * a tgs animates, a webp shows its real artwork) — the old
+    // * text-only cell showed the alt character in the system emoji
+    // * font, which for an imported pack is not the artwork at all
+    // * (twtest16 E: the grid never loaded a single document). The
+    // * official (builtin) sets keep their text cells untouched:
+    // * their glyphs ARE the standard emoji, and there are hundreds
+    // * of them.
+    const IconCellMedia = (props: {documentId: number}) => {
+      let host!: HTMLSpanElement;
+      onMount(() => {
+        host.append(wrapCustomEmoji({
+          docIds: [props.documentId as DocId],
+          middleware,
+          customEmojiSize: makeMediaSize(32, 32)
+        }));
+      });
+      return <span class="local-mode-icon-media" ref={host}></span>;
+    };
     const [expandedSet, setExpandedSet] = createSignal<string | undefined>(undefined);
     const [iconTarget, setIconTarget] = createSignal<'self' | 'peer'>('self');
     const [currentIcon, setCurrentIcon] = createSignal<number | undefined>(undefined);
@@ -1067,9 +1089,12 @@ export default function showLocalAssistantPopup(): void {
                         <button
                           class={`local-mode-icon-cell ${currentIcon() === icon.document_id && iconTarget() === 'self' ? 'is-current' : ''}`}
                           title={icon.alt || icon.file_name || ''}
+                          data-document-id={icon.document_id}
                           onClick={() => onPickIcon(icon.document_id)}
                         >
-                          {icon.alt || icon.file_name || '⭐'}
+                          {group.builtin ?
+                            (icon.alt || icon.file_name || '⭐') :
+                            <IconCellMedia documentId={icon.document_id} />}
                         </button>
                       )}
                     </For>

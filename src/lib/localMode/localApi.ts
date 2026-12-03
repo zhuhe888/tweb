@@ -1320,6 +1320,29 @@ const handlers: {[method: string]: LocalHandler} = {
     };
   },
 
+  // * appProfileManager.updateUserNote (the edit-contact tab's save
+  // * chain tail) expects a Bool back and then patches its cached
+  // * userFull itself; without a handler here the invoke rejected and
+  // * the tab reported a failed save ("发生错误，请稍后再试。") even
+  // * though the rename had already landed (twtest16 A3). The note is
+  // * not part of the TL user object: like the self bio it is kept in
+  // * the meta store and surfaced by users.getFullUser below.
+  'contacts.updateContactNote': async(params) => {
+    const userId = inputUserToId(params?.id);
+    const user = await resolveUser(userId);
+    if(userId === undefined || !user) {
+      throw badRequestError('USER_ID_INVALID', 'Local mode: updateContactNote for an unknown user');
+    }
+
+    const note = params?.note;
+    await LocalDb.put('meta', {
+      key: 'contactNote:' + userId,
+      note: note && note.text ? note : undefined
+    });
+
+    return true;
+  },
+
   // * Only the contact membership goes away; the dialog and its history
   // * stay, exactly like the real deleteContacts.
   'contacts.deleteContacts': async(params) => {
@@ -1368,6 +1391,12 @@ const handlers: {[method: string]: LocalHandler} = {
     }
 
     const fullUser = buildUserFull(user);
+    // * the contact note set through contacts.updateContactNote lives
+    // * in the meta store (see that handler)
+    const noteRecord = await LocalDb.get<{note?: any}>('meta', 'contactNote:' + user.id);
+    if(noteRecord?.note?.text) {
+      (fullUser as any).note = noteRecord.note;
+    }
     const wallPaper = await chatWallPaperFor(user.id);
     if(wallPaper) {
       // * fix5: the full peer's field is `wallpaper` — the old
@@ -4367,6 +4396,11 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
     if(peerId === undefined) {
       throw badRequestError('PEER_ID_INVALID', 'Local mode: addCallRecord without a peer');
     }
+    // * fix12: in a group, a call placed while the sender switch is
+    // * active is authored by the selected member, exactly like a
+    // * text or media send (the group topbar call button is new; the
+    // * private-chat path keeps the fix4 semantics below untouched)
+    const switched = peerId < 0 ? await getSenderSwitch(peerId) : undefined;
     const id = await nextMessageId();
     const message: any = {
       _: 'messageService',
@@ -4374,9 +4408,9 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
       // * out). Without it the bubble rendered as outgoing (it derives
       // * direction from from_id) while the call log and the history
       // * list read pFlags.out and showed an incoming call (fix4)
-      pFlags: {out: true},
+      pFlags: switched ? {} : {out: true},
       id,
-      from_id: peerUserPeer(LOCAL_SELF_USER_ID),
+      from_id: peerUserPeer(switched ? switched.fromId : LOCAL_SELF_USER_ID),
       peer_id: await outputPeer(peerId),
       date: nowDate(),
       action: {

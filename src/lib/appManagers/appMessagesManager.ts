@@ -10297,8 +10297,8 @@ export class AppMessagesManager extends AppManager {
   }
 
   // * fix7 (D4): the group online-count override — written by the
-  // * group profile editor and the topbar menu popup; read by
-  // * appProfileManager.getOnlines (and by those same editors to
+  // * group profile editor (fix12 removed the topbar menu popup);
+  // * read by appProfileManager.getOnlines (and by the editor to
   // * prefill the field)
   public localModeGetChatOnlineOverride(chatId: ChatId) {
     return this.apiManager.invokeApi('localMode.getChatOnlineOverride' as any, {
@@ -10310,7 +10310,15 @@ export class AppMessagesManager extends AppManager {
     return this.apiManager.invokeApi('localMode.setChatOnlineOverride' as any, {
       chat_id: chatId,
       count
-    } as any);
+    } as any).then((result) => {
+    // * fix12: the header subtitle is computed once per peer open,
+    // * so a count saved from the group profile editor only showed
+    // * after the chat was reopened (the old topbar-menu popup used
+    // * to refresh it itself; that entry is gone). Tell the open
+    // * topbar to re-read it.
+    this.rootScope.dispatchEvent('local_chat_online_override', {chatId});
+    return result;
+  });
   }
 
   public localModeGetGroupMembers(peerId: PeerId) {

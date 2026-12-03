@@ -1,8 +1,10 @@
 import {IS_WEBM_SUPPORTED} from '@environment/videoSupport';
 import {rgbIntToHex} from '@helpers/color';
+import safePlay from '@helpers/dom/safePlay';
 import {MediaSize} from '@helpers/mediaSize';
 import mediaSizes from '@helpers/mediaSizes';
 import {EmojiStatus, Document} from '@layer';
+import lottieLoader from '@lib/lottie/lottieLoader';
 import rootScope from '@lib/rootScope';
 import {Sparkles} from '@components/sparkles';
 import wrapSticker from '@components/wrappers/sticker';
@@ -14,6 +16,45 @@ const RENDER_SPARKLES = false; // performance issues
 // * anymore" that the middleware guards below return on. Anything else still surfaces.
 const ignoreCancelled = (err: ApiError) => {
   if(err?.type !== 'MIDDLEWARE') throw err;
+};
+
+// * Local mode (fix12): when ANY peer's emoji status changes while
+// * a chat is open, the status icons already on screen can freeze
+// * on one frame forever - the changed peer's own titles re-render
+// * in place with the new icon and stay paused, and even OTHER
+// * peers' bubble name tags stop (reproduced both ways). Synced
+// * (custom emoji) lottie players are shared per document and keep
+// * the ONE animation-intersector registration of whichever
+// * container created them first; when that registration's element
+// * is not the one on screen, nothing ever tells the player to play
+// * again, and no scroll or visibility change revives it (only a
+// * fresh render does). So after a status wrap lands, sweep every
+// * status icon in the document and start the ones still paused -
+// * a no-op for the healthy ones, which the intersector already
+// * has playing.
+const kickStatusAnimation = (middleware: () => boolean) => {
+  [350, 1200].forEach((delay) => {
+    setTimeout(() => {
+      if(!middleware()) {
+        return;
+      }
+
+      // * webm status icons are plain <video> elements, one per
+      // * container — start any that sit paused in the document
+      document.querySelectorAll<HTMLElement>('.emoji-status').forEach((el) => {
+        const video = el.querySelector('video');
+        if(video?.paused) {
+          safePlay(video);
+        }
+      });
+      // * lottie status icons are shared synced players whose
+      // * containers cannot be mapped back from the DOM reliably
+      // * (a player's element list holds the container that
+      // * created it, not every bubble showing it) — the loader
+      // * resumes the paused ones directly
+      lottieLoader.playPausedStatusPlayers();
+    }, delay);
+  });
 };
 
 export default async function wrapEmojiStatus({
@@ -60,7 +101,9 @@ export default async function wrapEmojiStatus({
     // * wrapSticker starts the load itself and only offers it through `render`. With no
     // * lazyLoadQueue to own it - a queue ignores a cancelled load for us - nothing else here
     // * holds that promise, so a middleware dying mid-load would leave it unhandled.
-    render?.catch(ignoreCancelled);
+    render?.then(() => {
+      kickStatusAnimation(middleware);
+    }).catch(ignoreCancelled);
 
     if(!middleware()) return;
     // * an already downloaded static custom emoji puts that same load into loadPromises, so

@@ -16904,11 +16904,6 @@
   },
   {
    "_": "langPackString",
-   "key": "LocalMode.TimeOverrideActive",
-   "value": "发送时间已设为 %s（点此修改）"
-  },
-  {
-   "_": "langPackString",
    "key": "LocalMode.TimeNow",
    "value": "现在"
   },
@@ -16916,11 +16911,6 @@
    "_": "langPackString",
    "key": "LocalMode.TimeYesterday",
    "value": "昨天"
-  },
-  {
-   "_": "langPackString",
-   "key": "LocalMode.TimeClear",
-   "value": "清除"
   },
   {
    "_": "langPackString",

@@ -995,39 +995,44 @@ export default class ChatContextMenu {
     };
 
     this.buttons = [this.createRateTranscriptionButton(), pollVoteRestrictionsButton, {
-      // * Local mode (fix10, C3): rewrite this message's exact time.
-      // * Sits in the same menu for every bubble kind — text, photo,
-      // * file and sticker alike (a sticker bubble reaches this menu
-      // * through the same pipeline; its documents only became real
-      // * stickers with the data-layer fix in localApi). Service
-      // * messages (call records, pins) are excluded: their date is
-      // * the event itself. Invisible outside local mode.
+      // * Local mode (fix13, was fix10 C3): rewrite this SENT
+      // * message's exact time — the one and only change-time entry
+      // * left (the date-pill send-time override is gone). Sits in
+      // * the same menu for every bubble kind — text, photo, file,
+      // * sticker and voice alike — and, new in fix13, on call
+      // * records: those are messageService bubbles, and excluding
+      // * all service messages was the real-device "right-click does
+      // * nothing" (a call record simply had no entry). Other
+      // * service messages (chat create, pins) stay excluded.
+      // * Invisible outside local mode.
       icon: 'edit',
       text: 'LocalMode.ChangeMessageTime',
       onClick: () => {
         const message = this.message as Message.message;
-            // * fix11 (C3): capture the peer NOW — the menu clears
-            // * this.peerId when it closes (onClose cleanup), and the
-            // * picker's Apply fires seconds later; reading this.peerId
-            // * inside onPick yielded undefined, the API threw
-            // * LOCAL_MODE_BAD_PARAMS and the change silently never
-            // * landed (the real twtest15 break, behind the mid decoy).
-            const peerId = this.peerId;
-            showLocalTimePickerPopup({
-          peerId,
-          managers: this.managers,
+        // * fix11 (C3): capture the peer NOW — the menu clears
+        // * this.peerId when it closes (onClose cleanup), and the
+        // * picker's Apply fires seconds later; reading this.peerId
+        // * inside onPick yielded undefined, the API threw
+        // * LOCAL_MODE_BAD_PARAMS and the change silently never
+        // * landed (the real twtest15 break, behind the mid decoy).
+        const peerId = this.peerId;
+        showLocalTimePickerPopup({
           initialDate: message.date,
           onPick: (date) => {
             // * fix11 (C3): use the peer captured in onClick (this.peerId
-                // * is undefined by now) and the message's own 'id' — the
-                // * data layer keys records by it (see saveLocalMessage /
-                // * messageKey). Swallow failures here instead of leaking
-                // * an unhandledrejection pageerror.
-                this.managers.appMessagesManager.localModeSetMessageDate(peerId, (message as Message.message).id, date).catch(() => {});
+            // * is undefined by now) and the message's own `id` — the
+            // * data layer keys records by it (see saveLocalMessage /
+            // * messageKey). Swallow failures here instead of leaking
+            // * an unhandledrejection pageerror.
+            this.managers.appMessagesManager.localModeSetMessageDate(peerId, (message as Message.message).id, date).catch(() => {});
           }
         });
       },
-      verify: () => isLocalMode() && !!this.message && this.message._ === 'message'
+      verify: () => isLocalMode() && !!this.message && (
+        this.message._ === 'message' ||
+        (this.message._ === 'messageService' &&
+          (this.message as Message.messageService).action?._ === 'messageActionPhoneCall')
+      )
     }, {
       // an anchored ephemeral message looks like any other, so the menu says first whose version
       // it is — above the choice to revert it (desktop's `InsertPollMenuLabel`, Android's hint)

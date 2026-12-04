@@ -752,17 +752,23 @@ function buildTextMessage(options: {
 }
 
 /** Convert the API-level InputReplyTo of a send call into the
- * MessageReplyHeader stored on the message itself. */
+ * MessageReplyHeader stored on the message itself. fix13: any shape
+ * carrying a reply_to_msg_id is accepted (the inject channel passes a
+ * bare {reply_to_msg_id} object), and a quote selection rides along —
+ * the real server echoes quote_text/quote_entities in the header, and
+ * the bubble's quote block renders from them. */
 function inputReplyToHeader(replyTo: any): any {
-  if(!replyTo) return undefined;
-  if(replyTo._ === 'inputReplyToMessage' && replyTo.reply_to_msg_id) {
-    return {
-      _: 'messageReplyHeader',
-      pFlags: {},
-      reply_to_msg_id: replyTo.reply_to_msg_id
-    };
-  }
-  return undefined;
+  if(!replyTo || !replyTo.reply_to_msg_id) return undefined;
+  if(replyTo._ === 'inputReplyToStory') return undefined;
+  const header: any = {
+    _: 'messageReplyHeader',
+    pFlags: {},
+    reply_to_msg_id: replyTo.reply_to_msg_id
+  };
+  if(replyTo.quote_text !== undefined) header.quote_text = replyTo.quote_text;
+  if(replyTo.quote_entities !== undefined) header.quote_entities = replyTo.quote_entities;
+  if(replyTo.quote_offset !== undefined) header.quote_offset = replyTo.quote_offset;
+  return header;
 }
 
 // * --- TL Dialog assembly from dialog records ---
@@ -985,7 +991,7 @@ async function dispatchInjectedMessage(peerId: number, message: any, countUnread
 export async function injectPeerMessage(
   peerId: number,
   text: string,
-  options?: {fromId?: number, date?: number, entities?: any[], media?: any}
+  options?: {fromId?: number, date?: number, entities?: any[], media?: any, replyTo?: any}
 ): Promise<any> {
   await ensureSelfInDb();
 
@@ -1002,7 +1008,11 @@ export async function injectPeerMessage(
     out: false,
     date: options?.date ?? nowDate(),
     text,
-    entities: options?.entities
+    entities: options?.entities,
+    // * fix13: a reply made while speaking as the peer / a group
+    // * member lands through this channel — the stored header names
+    // * the ORIGINAL message, never the speaking identity
+    replyTo: options?.replyTo
   };
 
   const message = options?.media ?
@@ -1590,8 +1600,11 @@ const handlers: {[method: string]: LocalHandler} = {
       peer: await outputPeer(peerId),
       fromId: LOCAL_SELF_USER_ID,
       out: true,
-      // * fix7 (D1): the composer's per-peer time override, when set
-      date: await sendDateFor(peerId),
+      // * fix13: sends always carry the current time — the fix7 (D1)
+      // * per-peer send-time override is gone by the user's word;
+      // * changing a message's moment happens on the SENT message
+      // * (localMode.setMessageDate), never on future ones
+      date: nowDate(),
       text: params?.message || '',
       entities: params?.entities,
       replyTo: inputReplyToHeader(params?.reply_to),
@@ -2152,12 +2165,14 @@ const handlers: {[method: string]: LocalHandler} = {
     const media = params?.media ? await mediaFromDescriptor(params.media) : undefined;
     return injectPeerMessage(peerId, params?.message || '', {
       fromId: params?.from_id !== undefined ? +params.from_id : undefined,
-      // * fix7 (D1): an explicit date wins; otherwise the peer's
-      // * composer time override applies, so switched sends and
-      // * assistant injections into the chat carry the set time too
-      date: params?.date !== undefined ? +params.date : await getMessageTimeOverride(peerId),
+      // * fix13: an explicit date wins, otherwise now — the fix7 (D1)
+      // * send-time override no longer applies to injections either
+      date: params?.date !== undefined ? +params.date : undefined,
       entities: params?.entities,
-      media
+      media,
+      // * fix13: a reply composed while switched arrives here — the
+      // * header names the original message (see inputReplyToHeader)
+      replyTo: inputReplyToHeader(params?.reply_to)
     });
   }
 };
@@ -2772,38 +2787,13 @@ async function setSenderSwitch(peerId: number, fromId: number): Promise<void> {
   });
 }
 
-// * --- message time override (fix7, D1) ---
-// * Per-peer record of the timestamp the composer's clock button set.
-// * While an entry exists, every message SENT into that peer — own
-// * sends (sendMessage / sendMedia / sendMultiMedia) and switched or
-// * injected ones (localMode.injectPeerMessage without an explicit
-// * date) — is stored with that date instead of the current time, so
-// * the bubble, the dialog preview and the history all show the chosen
-// * moment. Per-peer (not global), mirroring the senderSwitch registry
-// * directly above: the clock button lives in one chat's composer and
-// * its reminder strip belongs to that chat alone. The entry survives
-// * restarts (it is a registry record) until the user clears it from
-// * the strip.
-async function getMessageTimeOverride(peerId: number): Promise<number | undefined> {
-  const entries = await readRegistry<{date: number}>('messageTimeOverride');
-  const entry = entries[String(peerId)];
-  return entry && entry.date ? entry.date : undefined;
-}
-
-async function setMessageTimeOverride(peerId: number, date: number): Promise<void> {
-  await updateRegistry<{date: number}>('messageTimeOverride', (entries) => {
-    if(date) {
-      entries[String(peerId)] = {date};
-    } else {
-      delete entries[String(peerId)];
-    }
-  });
-}
-
-/** The date a message sent into this peer right now must carry. */
-async function sendDateFor(peerId: number): Promise<number> {
-  return (await getMessageTimeOverride(peerId)) ?? nowDate();
-}
+// * --- message time override (fix7, D1): REMOVED by fix13 ---
+// * The per-peer "future messages carry this time" registry is gone
+// * by the user's word (2026-12-04): sends always carry the current
+// * time, and the only way to change a moment is rewriting a SENT
+// * message (retimeLocalMessage below). A 'messageTimeOverride'
+// * registry record left in an old profile is simply never read
+// * again — inert data, no migration needed.
 
 // * --- fix7 (D4): the group online-count override registry --------
 // * The group profile editor's "online count" field. Upstream computes
@@ -3257,8 +3247,8 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
       peer: await outputPeer(peerId),
       fromId: switched ? switched.fromId : LOCAL_SELF_USER_ID,
       out: !switched,
-      // * fix7 (D1): the composer's per-peer time override, when set
-      date: await sendDateFor(peerId),
+      // * fix13: the current time (the fix7 (D1) override is gone)
+      date: nowDate(),
       text: params?.message || '',
       entities: params?.entities,
       replyTo: inputReplyToHeader(params?.reply_to),
@@ -3307,8 +3297,9 @@ const phase3Handlers: {[method: string]: LocalHandler} = {
     const peer = await outputPeer(peerId);
     const messages: any[] = [];
     const randomIds: (any | undefined)[] = [];
-    // * fix7 (D1): one override date for the whole album
-    const albumDate = await sendDateFor(peerId);
+    // * fix13: one current-time date for the whole album (the fix7
+    // * (D1) send-time override is gone)
+    const albumDate = nowDate();
     let groupedId: string | undefined;
     // * fix8 (defect 2): the items live in `multi_media` — that is
     // * the field sendGrouped actually sends (and the only one the
@@ -3714,6 +3705,270 @@ async function applyChatPhoto(chatId: number, inputPhoto: any): Promise<any | un
   };
   await saveLocalMessage(peerId, message, {});
   return message;
+}
+
+/** fix13: retime one stored message and re-sort its peer's history
+ * by time (the localMode.setMessageDate engine).
+ *
+ * Why not just rewrite `date` (the fix10/fix11 way)? The client
+ * renders a history strictly in mid order, so a date-only rewrite
+ * left the bubble sitting among today's messages wearing another
+ * day's clock — on the real device that read as "nothing happened".
+ * The user ruled the message must MOVE to its new moment. Mids are
+ * the account-global sequence (fix3) and cannot be invented, so the
+ * peer's EXISTING mid set is rotated among its records: sorted by
+ * (date, old mid), the records take the peer's mids in ascending
+ * order. Global uniqueness is preserved (same set), every per-peer
+ * reference that names a mid is remapped in the same pass
+ * (reply_to pointers, the dialog's top/read markers), and the
+ * answer's updates — delete the renumbered old mids, then the new
+ * messages in ascending order — move the open chat through the
+ * native pipeline. An album (shared grouped_id) moves as one block
+ * so its items never scatter.
+ *
+ * The record lookup is deliberately tolerant: the fix11 version did
+ * one exact-key get and the menu swallowed the resulting throw, so
+ * ANY shape drift in an old profile (a record whose `id` field is
+ * missing, a key written by an older build) failed 100% silently.
+ * Here the target is found by scanning the peer's records and
+ * matching record.id / message.id / key, with a whole-store fallback
+ * by key prefix for records the byPeer index cannot see (a missing
+ * peerId field), and the write-back normalizes the record shape. */
+async function retimeLocalMessage(
+  peerId: number,
+  messageId: number,
+  date: number
+): Promise<{updates: any[]} | undefined> {
+  const idOf = (record: any): number => {
+    const id = record?.message?.id ?? record?.id;
+    if(id !== undefined) return id;
+    // * last resort: the id is the key's suffix by construction
+    const suffix = typeof record?.key === 'string' ?
+      +record.key.slice(record.key.lastIndexOf(':') + 1) : NaN;
+    return Number.isInteger(suffix) ? suffix : undefined;
+  };
+  const matches = (record: any): boolean =>
+    record?.id === messageId ||
+    record?.message?.id === messageId ||
+    record?.key === LocalDb.messageKey(peerId, messageId);
+
+  let records = await LocalDb.getMessagesByPeer(peerId);
+  let target = records.find(matches);
+  if(!target) {
+    const prefix = `${peerId}:`;
+    const all = await LocalDb.getAll<any>('messages');
+    records = all.filter((record) =>
+      record?.peerId === peerId ||
+      (typeof record?.key === 'string' && record.key.startsWith(prefix)));
+    target = records.find(matches);
+  }
+  if(!target?.message) {
+    return undefined;
+  }
+
+  const oldIds = new Map<any, number>();
+  for(const record of records) {
+    oldIds.set(record, idOf(record));
+  }
+
+  // * the moving unit: the target plus its album siblings
+  const groupedId = target.message.grouped_id;
+  const unit = groupedId !== undefined && groupedId !== null ?
+    records.filter((record) => record?.message?.grouped_id === groupedId) :
+    [target];
+  const oldDate = target.message.date;
+  for(const record of unit) {
+    record.message = {...record.message, date};
+  }
+  // * the bubbles' date grouping follows the calendar day: a
+  // * cross-day move must re-insert the bubble even when its mid
+  // * (and so its position among its neighbours) does not change —
+  // * a plain edit update re-renders the bubble's clock but leaves
+  // * it sitting under the OLD day's separator until a reload
+  const dayOf = (ts: number) => {
+    const d = new Date(ts * 1000);
+    return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
+  };
+  const dayChanged = dayOf(oldDate) !== dayOf(date);
+
+  // * the peer's records in their new time order, and the peer's own
+  // * mid set in ascending order — the rotation pairs them up
+  const sorted = [...records].sort((a, b) =>
+    (a.message.date - b.message.date) || ((oldIds.get(a) || 0) - (oldIds.get(b) || 0)));
+  const midSet = records.map((record) => oldIds.get(record)).sort((a, b) => (a || 0) - (b || 0));
+  const remap = new Map<number, number>();
+  sorted.forEach((record, index) => {
+    const oldId = oldIds.get(record);
+    const newId = midSet[index];
+    if(oldId !== undefined && newId !== undefined && newId !== oldId) {
+      remap.set(oldId, newId);
+    }
+  });
+
+  const isChannelPeer = peerId < 0 && (await resolveChat(-peerId))?._ === 'channel';
+  const pts = await currentPts();
+  const updates: any[] = [];
+
+  if(!remap.size) {
+    // * position unchanged: write the unit back under its own keys
+    for(const record of unit) {
+      const newKey = LocalDb.messageKey(peerId, oldIds.get(record) as number);
+      if(record.key !== newKey) {
+        await LocalDb.delete('messages', record.key);
+      }
+      record.id = oldIds.get(record);
+      record.peerId = peerId;
+      record.key = newKey;
+      await LocalDb.put('messages', record);
+    }
+    const dialog = await LocalDb.get<any>('dialogs', peerId);
+    if(dialog && unit.some((record) => oldIds.get(record) === dialog.topMessageId)) {
+      dialog.date = date;
+      await LocalDb.put('dialogs', dialog);
+    }
+    if(dayChanged) {
+      // * same position, different day: delete + re-add under the
+      // * SAME mids so the renderer re-inserts the bubble into the
+      // * new day's group right away (an edit update would leave it
+      // * under the old separator until the chat is reloaded)
+      const unitSorted = [...unit].sort((a, b) => (oldIds.get(a) || 0) - (oldIds.get(b) || 0));
+      updates.push(isChannelPeer ? {
+        _: 'updateDeleteChannelMessages',
+        channel_id: -peerId,
+        messages: unitSorted.map((record) => oldIds.get(record)),
+        pts,
+        pts_count: 0
+      } : {
+        _: 'updateDeleteMessages',
+        pFlags: {},
+        messages: unitSorted.map((record) => oldIds.get(record)),
+        peerId,
+        pts,
+        pts_count: 0
+      });
+      for(const record of unitSorted) {
+        updates.push({
+          _: 'updateNewMessage',
+          message: record.message,
+          pts,
+          pts_count: 0
+        });
+      }
+      return {updates};
+    }
+    // * a clock-only edit within the same day: the native edit path
+    // * re-renders the bubble in place
+    updates.push({
+      _: isChannelPeer ? 'updateEditChannelMessage' : 'updateEditMessage',
+      ...(isChannelPeer ? {channel_id: -peerId} : {}),
+      message: target.message,
+      pts,
+      pts_count: 0
+    });
+    return {updates};
+  }
+
+  // * reply pointers inside this peer follow the rotation; the
+  // * records carrying one are dirty even when their own mid stays
+  const dirty = new Set<any>(unit);
+  for(const record of records) {
+    const replyTo = record?.message?.reply_to;
+    if(replyTo?.reply_to_msg_id !== undefined && remap.has(replyTo.reply_to_msg_id)) {
+      const next = {...replyTo, reply_to_msg_id: remap.get(replyTo.reply_to_msg_id)};
+      if(replyTo.reply_to_top_id !== undefined && remap.has(replyTo.reply_to_top_id)) {
+        next.reply_to_top_id = remap.get(replyTo.reply_to_top_id);
+      }
+      record.message = {...record.message, reply_to: next};
+      dirty.add(record);
+    }
+  }
+
+  // * the rotation is applied in two passes — delete every old key
+  // * first, then write the renumbered records. Interleaving the two
+  // * (delete one, write one) destroys records: the mid set is the
+  // * peer's own, so a renumbered record's NEW key is still occupied
+  // * by a record whose old-key delete is yet to come, and that
+  // * delete then removes the record just written.
+  const renumbered: any[] = [];
+  for(const record of sorted) {
+    const oldId = oldIds.get(record);
+    const newId = remap.get(oldId as number);
+    if(newId === undefined) {
+      continue;
+    }
+    await LocalDb.delete('messages', record.key);
+    record.key = LocalDb.messageKey(peerId, newId);
+    record.id = newId;
+    record.peerId = peerId;
+    record.message = {...record.message, id: newId};
+    renumbered.push(record);
+  }
+  for(const record of renumbered) {
+    await LocalDb.put('messages', record);
+    dirty.delete(record);
+  }
+  // * the remaining dirty records (album siblings that kept their
+  // * mid, reply carriers) are written back under their own key
+  for(const record of dirty) {
+    const newKey = LocalDb.messageKey(peerId, oldIds.get(record) as number);
+    if(record.key !== newKey) {
+      await LocalDb.delete('messages', record.key);
+    }
+    record.id = oldIds.get(record);
+    record.peerId = peerId;
+    record.key = newKey;
+    await LocalDb.put('messages', record);
+  }
+
+  // * the dialog follows the rotation: its top message is the one
+  // * now last by time (holding the peer's largest mid), and the
+  // * read markers are re-expressed in the new numbering so a read
+  // * message stays read
+  const dialog = await LocalDb.get<any>('dialogs', peerId);
+  if(dialog) {
+    const topRecord = sorted[sorted.length - 1];
+    dialog.topMessageId = midSet[midSet.length - 1];
+    dialog.date = topRecord?.message?.date ?? dialog.date;
+    const remapMarker = (marker: number): number => {
+      if(!marker) return marker;
+      let best = 0;
+      for(const record of records) {
+        const oldId = oldIds.get(record) || 0;
+        if(oldId <= marker) {
+          best = Math.max(best, remap.get(oldId) ?? oldId);
+        }
+      }
+      return best;
+    };
+    if(dialog.readInboxMaxId) dialog.readInboxMaxId = remapMarker(dialog.readInboxMaxId);
+    if(dialog.readOutboxMaxId) dialog.readOutboxMaxId = remapMarker(dialog.readOutboxMaxId);
+    await LocalDb.put('dialogs', dialog);
+  }
+
+  updates.push(isChannelPeer ? {
+    _: 'updateDeleteChannelMessages',
+    channel_id: -peerId,
+    messages: [...remap.keys()],
+    pts,
+    pts_count: 0
+  } : {
+    _: 'updateDeleteMessages',
+    pFlags: {},
+    messages: [...remap.keys()],
+    peerId,
+    pts,
+    pts_count: 0
+  });
+  renumbered.sort((a, b) => a.id - b.id);
+  for(const record of renumbered) {
+    updates.push({
+      _: 'updateNewMessage',
+      message: record.message,
+      pts,
+      pts_count: 0
+    });
+  }
+  return {updates};
 }
 
 const phase3Handlers2: {[method: string]: LocalHandler} = {
@@ -4316,14 +4571,16 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
     return {users: updatedUsers};
   },
 
-  /** fix10 (C3): rewrite one stored message's date (the bubble menu's
-   * 「更改准确时间」). The record is written directly — saveLocalMessage
-   * would also move the dialog's top-message pointer, which an edit
-   * of an older message must not do; the dialog's own date follows
-   * only when the edited message IS its top message. The answer is a
-   * plain Updates carrying updateEditMessage, so the open chat
-   * re-renders the bubble (and its date grouping) through the same
-   * path as a native edit. The message id never changes. */
+  /** fix13: rewrite one stored message's date (the bubble menu's
+   * 「更改时间」) AND re-sort the peer's history by time — the user
+   * ruled that a retimed message moves to its new moment (under that
+   * day's grey separator), it does not stay in place with a different
+   * clock. All the work lives in retimeLocalMessage; the answer
+   * carries the delete+new updates that move the open chat's bubbles
+   * (also for a cross-day move whose position does not change — an
+   * edit update would leave the bubble under the old day's
+   * separator), or a plain updateEditMessage for a same-day
+   * clock-only edit. */
   'localMode.setMessageDate': async(params) => {
     const peerId = params?.peer_id !== undefined ? +params.peer_id : undefined;
     const messageId = params?.message_id !== undefined ? +params.message_id : undefined;
@@ -4332,23 +4589,14 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
       throw badRequestError('LOCAL_MODE_BAD_PARAMS', 'Local mode: setMessageDate needs peer_id, message_id and date');
     }
 
-    const record = await LocalDb.get<any>('messages', LocalDb.messageKey(peerId, messageId));
-    if(!record?.message) {
+    const retimed = await retimeLocalMessage(peerId, messageId, date);
+    if(!retimed) {
       throw badRequestError('MESSAGE_ID_INVALID', 'Local mode: setMessageDate for an unknown message');
-    }
-
-    record.message = {...record.message, date};
-    await LocalDb.put('messages', record);
-
-    const dialog = await LocalDb.get<any>('dialogs', peerId);
-    if(dialog && dialog.topMessageId === messageId) {
-      dialog.date = date;
-      await LocalDb.put('dialogs', dialog);
     }
 
     return {
       _: 'updates',
-      updates: [{_: 'updateEditMessage', message: record.message}],
+      updates: retimed.updates,
       users: [],
       chats: [],
       date: nowDate(),
@@ -4396,25 +4644,9 @@ const phase3Handlers2: {[method: string]: LocalHandler} = {
     return true;
   },
 
-  // * fix7 (D1): the composer clock button's registry — read on
-  // * composer mount (to light the reminder strip) and written by the
-  // * time picker popup. date 0 (or absent) means "no override".
-  'localMode.getMessageTimeOverride': async(params) => {
-    const peerId = params?.peer_id !== undefined ? +params.peer_id : undefined;
-    if(peerId === undefined) {
-      throw badRequestError('PEER_ID_INVALID', 'Local mode: getMessageTimeOverride without a peer');
-    }
-    return {date: (await getMessageTimeOverride(peerId)) || 0};
-  },
-
-  'localMode.setMessageTimeOverride': async(params) => {
-    const peerId = params?.peer_id !== undefined ? +params.peer_id : undefined;
-    if(peerId === undefined) {
-      throw badRequestError('PEER_ID_INVALID', 'Local mode: setMessageTimeOverride without a peer');
-    }
-    await setMessageTimeOverride(peerId, params?.date !== undefined ? +params.date : 0);
-    return true;
-  },
+  // * fix13: localMode.get/setMessageTimeOverride are gone with the
+  // * send-time override itself — an old client calling them lands on
+  // * the loud 400 fallback, like any other unhandled method.
 
   // * fix7 (D4): the group online-count override — read by the
   // * profile manager's getOnlines (via the apiManager bridge, chat

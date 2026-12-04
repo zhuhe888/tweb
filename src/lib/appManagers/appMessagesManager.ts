@@ -3293,7 +3293,10 @@ export class AppMessagesManager extends AppManager {
           peerId,
           text,
           fromId: switched.from_id as UserId,
-          entities: options.entities?.length ? this.getInputEntities(options.entities) : undefined
+          entities: options.entities?.length ? this.getInputEntities(options.entities) : undefined,
+          // * fix13: the reply target rides along — without it a reply
+          // * composed while switched silently lost its quote
+          replyTo: options.replyTo ?? this.getInputReplyTo(options)
         });
         return;
       }
@@ -4761,7 +4764,9 @@ export class AppMessagesManager extends AppManager {
           fromId: switched.from_id as UserId,
           media: inputMedia._ === 'inputMediaDocument' ?
             {kind: 'documentRef', document_id: (inputMedia.id as InputDocument).id} :
-            {kind: 'photoRef', photo_id: (inputMedia.id as InputPhoto).id}
+            {kind: 'photoRef', photo_id: (inputMedia.id as InputPhoto).id},
+          // * fix13: same reply passthrough as the text divert
+          replyTo: options.replyTo ?? this.getInputReplyTo(options)
         });
         return;
       }
@@ -10252,14 +10257,20 @@ export class AppMessagesManager extends AppManager {
     text: string,
     fromId?: UserId,
     entities?: any[],
-    media?: any
+    media?: any,
+    // * fix13: the composer's reply target (an InputReplyTo built by
+    // * getInputReplyTo) — a send rerouted through the inject channel
+    // * must carry it, or the stored message loses its reply_to and
+    // * renders without the quote block
+    replyTo?: any
   }) {
     return this.apiManager.invokeApi('localMode.injectPeerMessage' as any, {
       peer_id: options.peerId,
       message: options.text,
       from_id: options.fromId,
       entities: options.entities,
-      media: options.media
+      media: options.media,
+      reply_to: options.replyTo
     } as any);
   }
 
@@ -10279,22 +10290,10 @@ export class AppMessagesManager extends AppManager {
     } as any);
   }
 
-  // * fix7 (D1): the composer clock button's per-peer time override —
-  // * read by the chat input on mount (reminder strip) and written by
-  // * the time picker popup; the send handlers consult the same
-  // * registry in the data layer
-  public localModeGetMessageTimeOverride(peerId: PeerId) {
-    return this.apiManager.invokeApi('localMode.getMessageTimeOverride' as any, {
-      peer_id: peerId
-    } as any) as Promise<{date: number}>;
-  }
-
-  public localModeSetMessageTimeOverride(peerId: PeerId, date: number) {
-    return this.apiManager.invokeApi('localMode.setMessageTimeOverride' as any, {
-      peer_id: peerId,
-      date
-    } as any);
-  }
+  // * fix13: the localModeGet/SetMessageTimeOverride wrappers are
+  // * gone with the fix7 (D1) send-time override itself — changing a
+  // * moment now happens only on sent messages, through
+  // * localModeSetMessageDate below.
 
   // * fix7 (D4): the group online-count override — written by the
   // * group profile editor (fix12 removed the topbar menu popup);
@@ -10311,14 +10310,14 @@ export class AppMessagesManager extends AppManager {
       chat_id: chatId,
       count
     } as any).then((result) => {
-    // * fix12: the header subtitle is computed once per peer open,
-    // * so a count saved from the group profile editor only showed
-    // * after the chat was reopened (the old topbar-menu popup used
-    // * to refresh it itself; that entry is gone). Tell the open
-    // * topbar to re-read it.
-    this.rootScope.dispatchEvent('local_chat_online_override', {chatId});
-    return result;
-  });
+      // * fix12: the header subtitle is computed once per peer open,
+      // * so a count saved from the group profile editor only showed
+      // * after the chat was reopened (the old topbar-menu popup used
+      // * to refresh it itself; that entry is gone). Tell the open
+      // * topbar to re-read it.
+      this.rootScope.dispatchEvent('local_chat_online_override', {chatId});
+      return result;
+    });
   }
 
   public localModeGetGroupMembers(peerId: PeerId) {
@@ -10335,11 +10334,12 @@ export class AppMessagesManager extends AppManager {
     } as any);
   }
 
-  /** fix10 (C3): rewrite a stored message's date from the bubble
-   * context menu. The data layer answers with an Updates carrying
-   * updateEditMessage; feeding it through the updates manager is
-   * what re-renders the open bubble (time + date grouping) through
-   * the native edit path. */
+  /** fix13 (was fix10 C3): rewrite a stored message's date from the
+   * bubble context menu and re-sort the peer's history by time. The
+   * data layer answers with an Updates carrying updateEditMessage
+   * when the message keeps its position, or a delete+new sequence
+   * for every renumbered message when it moves; feeding either
+   * through the updates manager is what makes the open chat follow. */
   public localModeSetMessageDate(peerId: PeerId, mid: number, date: number) {
     return this.apiManager.invokeApi('localMode.setMessageDate' as any, {
       peer_id: peerId,
@@ -10393,7 +10393,9 @@ export class AppMessagesManager extends AppManager {
       peerId: options.peerId,
       text: options.caption || '',
       fromId,
-      media
+      media,
+      // * fix13: a media reply composed while switched keeps its quote
+      replyTo: this.getInputReplyTo(options)
     });
   }
 

@@ -614,10 +614,8 @@ const lang = {
   // * Local mode fix7: message time override (D1), usernames (D2),
   // * presence tiers (D3) and the group online count (D4)
   'LocalMode.MessageTime': 'Message Time',
-  'LocalMode.TimeOverrideActive': 'Sending time: %s (tap to change)',
   'LocalMode.TimeNow': 'Now',
   'LocalMode.TimeYesterday': 'Yesterday',
-  'LocalMode.TimeClear': 'Clear',
   'LocalMode.TimeApply': 'Set Time',
   'LocalMode.Username': 'Username',
   'LocalMode.PresenceJustNow': 'Just now',

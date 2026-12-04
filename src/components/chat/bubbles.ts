@@ -12,11 +12,10 @@ import rootScope from '@lib/rootScope';
 import BubbleGroups from '@components/chat/bubbleGroups';
 import createDateBubble from '@components/chat/dateBubble';
 import showDatePickerPopup from '@components/popups/datePicker';
-// * Local mode (PC offline build, fix10 C2): the date pill opens the
-// * message time picker instead of the calendar jump - gated by
-// * isLocalMode() at click time, inert upstream
-import {isLocalMode} from '@lib/localMode/seed';
-import showLocalTimePickerPopup from '@components/popups/localTimePicker';
+// * fix13: the date pill's local-mode detour (fix10 C2 — the pill
+// * opened the send-time picker for future messages) is removed
+// * with the send-time override itself; the pill is upstream again
+// * (calendar jump) in every mode.
 import confirmationPopup from '@components/confirmationPopup';
 import showStickersPopup from '@components/popups/stickers';
 import ProgressivePreloader from '@components/preloader';
@@ -4170,26 +4169,6 @@ export default class ChatBubbles {
       for(const timestamp in this.dateMessages) {
         const d = this.dateMessages[timestamp];
         if(d.div === bubble) {
-          // * Local mode (fix10, C2): the date pill is the first-time
-          // * control - it opens the message time picker for this
-          // * chat instead of the calendar jump, prefilled with the
-          // * pill's date (at the current time of day, ready to be
-          // * adjusted): every message sent afterwards carries the
-          // * picked moment until the override is cleared in the
-          // * same popup. The sticky fake pill resolves to the same
-          // * group div above, so both pills land here.
-          if(isLocalMode()) {
-            const pillDate = new Date(+timestamp);
-            const nowTime = new Date();
-            pillDate.setHours(nowTime.getHours(), nowTime.getMinutes(), 0, 0);
-            showLocalTimePickerPopup({
-              peerId: this.chat.peerId,
-              managers: this.managers,
-              initialDate: Math.floor(pillDate.getTime() / 1000)
-            });
-            break;
-          }
-
           // Multi-select range only makes sense when the user can actually
           // delete messages on both sides — otherwise the range pick is a
           // dead-end UI.
